@@ -394,20 +394,38 @@ const info = await eda.dmt_Project.getCurrentProjectInfo();
 if (!info || !info.uuid) throw new Error('no project open (state=' + state + ')');
 out.project = { uuid: info.uuid, friendlyName: info.friendlyName };
 
-// A fresh project has no PCB; createPcb makes exactly one (createBoard would also leave a
-// duplicate board behind).
+// The project must ship with exactly one PCB, owned by its board.  Measured behaviour on a
+// freshly created + reopened folder project: ``createPcb`` yields a *floating* PCB, and the
+// board then materialises its own board-owned PCB beside it, so naively calling createPcb
+// leaves two.  Strategy: prefer a board-owned PCB; if only a floating one exists, delete it
+// and let the board's own PCB come up; only create one if neither appears.
 let pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
-let pcbUuid;
-if (!pcbs.length) {
-  pcbUuid = await eda.dmt_Pcb.createPcb();
-  if (!pcbUuid) throw new Error('createPcb failed');
+out.pcbBefore = pcbs.map((p) => p.name + '@' + (p.parentBoardName || 'floating'));
+let pcb = pcbs.find((item) => item.parentBoardName) || null;
+let createdFloating = null;
+if (!pcb) {
+  createdFloating = await eda.dmt_Pcb.createPcb();
+  if (!createdFloating) throw new Error('createPcb failed');
   await eda.dmt_Project.waitForReady(info.uuid, 60000).catch(() => false);
-  await new Promise((r) => setTimeout(r, 700));
+  await new Promise((r) => setTimeout(r, 800));
   pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
-} else {
-  pcbUuid = (pcbs.find((p) => p.parentBoardName) || pcbs[0]).uuid;
+  pcb = pcbs.find((item) => item.parentBoardName) || null;
+  if (!pcb) {
+    // No board-owned PCB materialised; the created one is all there is, so keep it.
+    pcb = pcbs.find((item) => item.uuid === createdFloating) || pcbs[0];
+  }
 }
+if (!pcb) throw new Error('no PCB available after createPcb');
+const pcbUuid = pcb.uuid;
 out.pcbUuid = pcbUuid;
+
+// Drop the floating PCB if a board-owned one is what we are building on.
+if (createdFloating && pcb.uuid !== createdFloating) {
+  await eda.dmt_Pcb.deletePcb(createdFloating);
+  await eda.dmt_Project.waitForReady(info.uuid, 60000).catch(() => false);
+  await new Promise((r) => setTimeout(r, 500));
+}
+out.pcbsAfter = ((await eda.dmt_Pcb.getAllPcbsInfo()) || []).map((p) => p.name + '@' + (p.parentBoardName || 'floating'));
 const tabId = await eda.dmt_EditorControl.openDocument(pcbUuid);
 if (!tabId) throw new Error('openDocument returned no tab');
 if (!(await eda.dmt_EditorControl.waitForDocumentReady(tabId, 60000))) throw new Error('PCB document not ready');

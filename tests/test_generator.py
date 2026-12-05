@@ -317,6 +317,20 @@ class TestGenerationRoundTrip:
         for (px, py), (ax, ay) in zip(planned, actual, strict=True):
             assert (ax, ay) == pytest.approx((px, py), abs=0.05)
 
+    def test_project_ships_exactly_one_board_owned_pcb(self, generated) -> None:
+        """A delivered project must not carry a floating PCB beside the board's own."""
+        import json
+
+        project = generated["project"]
+        manifest = json.loads(project.eprj3_path.read_text(encoding="utf-8"))
+        profile = manifest.get("profile", {})
+        pcbs = profile.get("pcbs", {})
+        boards = profile.get("boards", {})
+        assert len(pcbs) == 1, f"expected one PCB, got {[p.get('title') for p in pcbs.values()]}"
+        assert len(boards) == 1, f"expected one board, got {[b.get('title') for b in boards.values()]}"
+        sole = next(iter(pcbs.values()))
+        assert sole.get("board"), "the sole PCB must belong to the board, not float"
+
     def test_no_coordinate_was_scaled_by_a_mil_millimetre_mixup(self, generated) -> None:
         """A 39.37x unit error is the classic failure; guard the magnitudes explicitly."""
         geometry = extract_archive_geometry(generated["project"].gerber_path)
