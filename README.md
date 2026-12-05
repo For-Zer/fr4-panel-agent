@@ -21,10 +21,29 @@
 
 ## 路线图
 
-- [ ] 接入 `eda-core` 共享底座（CLI 封装、Gerber 几何与叠图渲染引擎）
+- [x] 接入 `eda-core` 共享底座（CLI 封装、Gerber 几何与叠图渲染引擎）
 - [ ] MVP：1 块开源主板跑通 `读取主板 → 生成面板 .eprj3 → Gerber 叠图核验 + 配色效果图` 并下单打样实物
 - [ ] 高度感知铜柱匹配 + 自然语言改版闭环
 - [ ] 多模型评测与 ≥ 3 个可运行完整验收样例
+
+## 共享底座接入
+
+本项目复用 `eda-core`（本地同级目录 `../eda-core`）的以下能力，开发期为可编辑依赖：
+
+| 用途 | 来源 |
+| :--- | :--- |
+| 主板 `.eprj3` 无头读取、板框/器件/焊盘/Gerber 导出 | `eda_core.cli.EdaCliClient` + `eda_core.geometry` |
+| 面板 Gerber 解析、板框中心线与开孔尺寸 | `eda_core.geometry.parse_gerber` / `centerline_outline` |
+| 主板 + 面板叠图 PNG 与孔心最大偏差（≤ 0.05 mm 判据） | `eda_core.geometry.render_overlay_png` |
+| 铣刀内角圆角（≥ 0.4 mm）与最小槽宽（≥ 0.8 mm）工艺校验 | `eda_core.geometry.check_panel_dfm` |
+| 交互器件识别结果的多模型评测 | `eda_core.eval.BenchmarkRunner` |
+
+安装：
+
+```powershell
+cd e:\geminiworker\eda-core; python -m pip install -e ".[dev]"
+cd e:\geminiworker\fr4-panel-agent; python -m pip install -e ".[dev]"
+```
 
 ## 开源协议
 
