@@ -26,6 +26,12 @@ from .generator import (
     extract_archive_geometry,
     generate_panel_project,
 )
+from .preview import (
+    PanelVerification,
+    VerificationError,
+    render_panel_effect_png,
+    verify_panel_against_board,
+)
 
 __all__ = [
     "__version__",
@@ -39,10 +45,14 @@ __all__ = [
     "PanelLayout",
     "PanelOpening",
     "PanelProject",
+    "PanelVerification",
     "Tolerance",
+    "VerificationError",
     "build_panel_layout",
     "classify_interactive_parts",
     "extract_archive_geometry",
     "extract_motherboard",
     "generate_panel_project",
+    "render_panel_effect_png",
+    "verify_panel_against_board",
 ]

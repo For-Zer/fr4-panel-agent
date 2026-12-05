@@ -1,0 +1,185 @@
+"""Command-line entry point: ``python -m fr4_panel_agent build``.
+
+    python -m fr4_panel_agent build \
+        --board C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/呼吸灯板-555.eprj3 \
+        --out   output/555 \
+        --color black
+
+Reads the motherboard (read-only), classifies its interactive parts, generates a companion
+FR4 panel ``.eprj3`` through the editor, exports the panel Gerber, verifies the panel
+against the board, and writes a report plus the two review images.  Exit code 0 means every
+MVP acceptance criterion was met.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from .classifier import classify_interactive_parts
+from .extractor import ExtractionError, extract_motherboard
+from .generator import GeneratorError, build_panel_layout, generate_panel_project
+from .preview import (
+    MAX_HOLE_CENTRE_ERROR_MM,
+    VerificationError,
+    render_panel_effect_png,
+    verify_panel_against_board,
+)
+
+__all__ = ["main", "build"]
+
+#: Panel colourways offered by the JLC process.
+COLOUR_CHOICES = ("black", "white")
+
+
+def build(
+    board_path: str | Path,
+    out_dir: str | Path,
+    *,
+    colour: str = "black",
+    friendly_name: str | None = None,
+    project_root: str | Path = "C:/Users/Admin/Documents/LCEDA-Pro/projects",
+    margin_mm: float | None = None,
+    add_pilots: bool = True,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Run the whole panel pipeline and write the report + images into ``out_dir``."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    board = extract_motherboard(board_path)
+    classification = classify_interactive_parts(board)
+    layout = build_panel_layout(
+        board,
+        classification,
+        margin_mm=margin_mm if margin_mm is not None else 3.0,
+        add_pilots=add_pilots,
+        silk_title=title,
+    )
+
+    project = generate_panel_project(
+        layout,
+        out_path,
+        project_root=project_root,
+        friendly_name=friendly_name,
+    )
+
+    verification = verify_panel_against_board(
+        board, layout, classification, project.gerber_path
+    )
+    effect_png = render_panel_effect_png(
+        layout, classification, out_path / f"panel_effect_{colour}.png", colour=colour
+    )
+
+    acceptance = {
+        "drc_passed": project.drc_passed,
+        "dfm_ok": verification.dfm_ok,
+        "hole_centre_ok": verification.hole_ok,
+        "max_hole_centre_error_mm": round(verification.max_centre_error_mm, 6),
+        "max_hole_centre_error_allowed_mm": MAX_HOLE_CENTRE_ERROR_MM,
+        "dfm_error_count": len(
+            [issue for issue in verification.dfm_issues if issue.get("severity") == "error"]
+        ),
+        "ok": bool(project.drc_passed and verification.ok),
+    }
+
+    report: dict[str, Any] = {
+        "board": board.to_dict(),
+        "classification": classification.to_dict(),
+        "panel": layout.to_dict(),
+        "project": project.to_dict(),
+        "verification": verification.to_dict(),
+        "acceptance": acceptance,
+        "images": {
+            "overlay_png": verification.metadata.get("overlay_png"),
+            "effect_png": effect_png,
+            "colour": colour,
+        },
+        "warnings": [*board.warnings, *classification.warnings, *layout.warnings, *project.warnings, *verification.warnings],
+    }
+    report_path = out_path / "report.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    report["report_path"] = str(report_path).replace("\\", "/")
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m fr4_panel_agent",
+        description="Generate a companion FR4 front panel for a JLCEDA Pro motherboard.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    build_cmd = sub.add_parser("build", help="build a panel for one motherboard")
+    build_cmd.add_argument("--board", required=True, help="motherboard .eprj3 (read-only)")
+    build_cmd.add_argument("--out", required=True, help="output directory for report and images")
+    build_cmd.add_argument(
+        "--color", choices=COLOUR_CHOICES, default="black", help="panel colourway (default: black)"
+    )
+    build_cmd.add_argument(
+        "--project-root",
+        default="C:/Users/Admin/Documents/LCEDA-Pro/projects",
+        help="editor project root the panel .eprj3 is created in",
+    )
+    build_cmd.add_argument("--name", default=None, help="panel project friendly name")
+    build_cmd.add_argument("--margin-mm", type=float, default=None, help="panel border beyond the board")
+    build_cmd.add_argument("--no-pilots", action="store_true", help="do not add fastener pilot holes")
+    build_cmd.add_argument("--title", default=None, help="silkscreen title override")
+
+    args = parser.parse_args(argv)
+    if args.command != "build":  # pragma: no cover - argparse guarantees the subcommand
+        parser.error(f"unknown command {args.command!r}")
+
+    try:
+        report = build(
+            args.board,
+            args.out,
+            colour=args.color,
+            friendly_name=args.name,
+            project_root=args.project_root,
+            margin_mm=args.margin_mm,
+            add_pilots=not args.no_pilots,
+            title=args.title,
+        )
+    except (ExtractionError, GeneratorError, VerificationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    board = report["board"]
+    panel = report["panel"]
+    project = report["project"]
+    verification = report["verification"]
+    acceptance = report["acceptance"]
+
+    print(f"board             : {board['friendly_name']} "
+          f"({board['width_mm']:.2f} x {board['height_mm']:.2f} mm, "
+          f"{len(board['components'])} components)")
+    print(f"standoff          : {report['classification']['standoff_length_mm']:.1f} mm "
+          f"(tallest: {report['classification']['tallest_component'] or 'n/a'})")
+    print(f"panel             : {panel['width_mm']:.2f} x {panel['height_mm']:.2f} mm, "
+          f"{len(panel['cutouts'])} opening(s), {len(panel['pilots'])} pilot hole(s)")
+    print(f"panel project     : {project['project_path']}")
+    print(f"panel gerber      : {project['gerber_path']}")
+    print(f"DRC               : {'PASS' if acceptance['drc_passed'] else 'FAIL'}")
+    print(f"opening centres   : {verification['matched_holes']}/{verification['hole_count_board']} "
+          f"on their part, max deviation {verification['max_centre_error_mm']:.4f} mm "
+          f"(limit {MAX_HOLE_CENTRE_ERROR_MM})")
+    print(f"DFM               : {acceptance['dfm_error_count']} error(s)")
+    print(f"overlay image     : {report['images']['overlay_png']}")
+    print(f"effect image      : {report['images']['effect_png']}")
+    print(f"report            : {report['report_path']}")
+
+    if report["warnings"]:
+        print("\nwarnings:")
+        for warning in report["warnings"]:
+            print(f"  - {warning}")
+
+    print(f"\nRESULT: {'PASS' if acceptance['ok'] else 'FAIL'}")
+    return 0 if acceptance["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
