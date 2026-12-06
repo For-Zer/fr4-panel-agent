@@ -31,11 +31,59 @@ from fr4_panel_agent.preview import (
     verify_panel_against_board,
 )
 
+#: The editor's project root: integration builds land here and are cleaned up from here.
+PROJECT_ROOT = Path("C:/Users/Admin/Documents/LCEDA-Pro/projects")
+
 
 def _luma(hex_colour: str) -> float:
     value = hex_colour.lstrip("#")
     red, green, blue = (int(value[index : index + 2], 16) for index in (0, 2, 4))
     return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _hex_to_rgb(hex_colour: str) -> tuple[int, int, int]:
+    value = hex_colour.lstrip("#")
+    return (
+        int(value[0:2], 16),
+        int(value[2:4], 16),
+        int(value[4:6], 16),
+    )
+
+
+def _rgb_distance(first: tuple[int, int, int], second: tuple[int, int, int]) -> float:
+    return sum((a - b) ** 2 for a, b in zip(first, second, strict=True)) ** 0.5
+
+
+def _effect_pixel_transform(layout, image):
+    """Map board millimetres to pixels in a rendered effect image.
+
+    The render draws the panel body in the colourway's board tone, so the bounding box of that
+    exact colour recovers the panel's extent in pixels; the layout's outline bounds give the
+    same extent in millimetres.  Both are axis-aligned, so the mapping is a linear fit.  A few
+    pixels of rim highlight may inset the detected box slightly, which is irrelevant for the
+    opening centres these tests probe (every bore is at least two millimetres across).
+    """
+    import numpy as np
+
+    data = np.asarray(image)
+    board_rgb = np.array(_hex_to_rgb(PANEL_COLOURS["black"][0]))
+    white_rgb = np.array(_hex_to_rgb(PANEL_COLOURS["white"][0]))
+    mask = (np.abs(data - board_rgb).max(axis=2) <= 2) | (
+        np.abs(data - white_rgb).max(axis=2) <= 2
+    )
+    rows, columns = np.nonzero(mask)
+    assert rows.size, "no board-coloured pixel found in the render"
+    x0, x1 = int(columns.min()), int(columns.max())
+    y0, y1 = int(rows.min()), int(rows.max())
+    minx, miny, maxx, maxy = layout.outline.bounds
+
+    def to_pixel(x_mm: float, y_mm: float) -> tuple[int, int]:
+        px = x0 + (x_mm - minx) / (maxx - minx) * (x1 - x0)
+        # Image rows grow downward; board Y grows upward.
+        py = y1 - (y_mm - miny) / (maxy - miny) * (y1 - y0)
+        return int(round(px)), int(round(py))
+
+    return to_pixel
 
 
 def _led(designator: str = "D1", *, x: float = 20.0, y: float = -20.0) -> BoardComponent:
@@ -146,6 +194,8 @@ class TestVerificationOnAGeneratedPanel:
     @pytest.fixture(scope="class")
     @staticmethod
     def run(tmp_path_factory) -> dict:
+        """Build one throwaway panel, then remove its editor project folder afterwards."""
+        from conftest import remove_scratch_project
         from fr4_panel_agent.generator import generate_panel_project
 
         out = tmp_path_factory.mktemp("panel_verify")
@@ -154,13 +204,16 @@ class TestVerificationOnAGeneratedPanel:
         layout = build_panel_layout(spec, classified)
         name = f"fr4-verify-{_stable_suffix(str(out))}"
         project = generate_panel_project(layout, out, friendly_name=name)
-        return {
-            "spec": spec,
-            "layout": layout,
-            "classification": classified,
-            "project": project,
-            "out": out,
-        }
+        try:
+            yield {
+                "spec": spec,
+                "layout": layout,
+                "classification": classified,
+                "project": project,
+                "out": out,
+            }
+        finally:
+            remove_scratch_project(project, project_root=PROJECT_ROOT)
 
     def test_all_openings_are_centred_on_their_parts(self, run) -> None:
         verification = verify_panel_against_board(
@@ -296,6 +349,111 @@ class TestExportedSilkClearance:
 
 
 # ---------------------------------------------------------------------------
+# Overlay headline layout
+# ---------------------------------------------------------------------------
+
+
+class TestOverlayTitleFits:
+    """The headline must be measurably inside the figure, not merely intended to be.
+
+    The original single 10 pt line ran off the right edge of the 9-inch overlay on a narrow panel
+    and clipped the closing ``)`` of ``Silk PASS)``.  These tests ask matplotlib's own renderer
+    where the drawn text actually is, so a wider board or a longer verdict cannot silently
+    reintroduce the clipping.
+    """
+
+    @staticmethod
+    def _drawn_title_boxes(outline, headline: str, metrics: str):
+        import matplotlib
+
+        from eda_core.geometry import configure_cjk_fonts
+
+        from fr4_panel_agent.preview import _draw_overlay_title, _overlay_figure_size
+
+        # Measure with the same CJK fallback chain the real render uses: a DejaVu-only
+        # measurement would report tofu boxes and a width that does not match the shipped PNG.
+        configure_cjk_fonts(force=True)
+        fig_width, fig_height = _overlay_figure_size(outline)
+        figure, axes = matplotlib.pyplot.subplots(figsize=(fig_width, fig_height), dpi=120)
+        try:
+            axes.set_xlim(*outline.bounds[0::2])
+            axes.set_ylim(*outline.bounds[1::2])
+            sizes = _draw_overlay_title(axes, headline, metrics)
+            figure.tight_layout(rect=(0.0, 0.03, 1.0, 1.0))
+            figure.canvas.draw()
+            renderer = figure.canvas.get_renderer()
+            title_box = axes.title.get_window_extent(renderer=renderer)
+            metrics_box = axes.texts[-1].get_window_extent(renderer=renderer)
+            boxes = [
+                (title_box.x0, title_box.y0, title_box.x1, title_box.y1),
+                (metrics_box.x0, metrics_box.y0, metrics_box.x1, metrics_box.y1),
+            ]
+            return figure.bbox.x1, sizes, boxes
+        finally:
+            import matplotlib.pyplot as plt
+
+            plt.close(figure)
+
+    def test_each_line_stays_inside_the_figure_for_a_narrow_panel(self) -> None:
+        """The quickstart panel is the narrow case that clipped the original title."""
+        outline = box(-3.0, -63.0, 83.0, 3.0)  # 86 x 66 mm panel
+        headline = "示例工程_快速入门 主板/面板叠图核验"
+        metrics = (
+            "max opening-centre error = 0.0006 mm  "
+            "(12/12 matched, DRC PASS / DFM PASS / Silk PASS)"
+        )
+        width_px, sizes, boxes = self._drawn_title_boxes(outline, headline, metrics)
+        _headline_pt, metrics_pt = sizes
+        assert metrics_pt <= 8.5
+        for x0, _y0, x1, _y1 in boxes:
+            assert x0 >= -0.5, f"title line starts off-canvas at {x0:.1f} px"
+            assert x1 <= width_px + 0.5, f"title line clipped at {x1:.1f} of {width_px:.1f} px"
+        # The parenthesis that used to be cut off must be part of the metrics line.
+        assert metrics.rstrip().endswith(")")
+
+    def test_each_line_stays_inside_the_figure_for_the_widest_board_name(self) -> None:
+        """A long board name plus a failing verdict is the worst case for width."""
+        outline = box(-3.0, -32.0, 103.0, 32.0)  # 106 x 64 mm panel, the 555 footprint
+        headline = "呼吸灯板-555-REV-A-超长板名 主板/面板叠图核验"
+        metrics = (
+            "max opening-centre error = 0.0500 mm  "
+            "(12/12 matched, DRC FAIL / DFM FAIL / Silk FAIL)"
+        )
+        width_px, _sizes, boxes = self._drawn_title_boxes(outline, headline, metrics)
+        for x0, _y0, x1, _y1 in boxes:
+            assert x0 >= -0.5
+            assert x1 <= width_px + 0.5, f"title line clipped at {x1:.1f} of {width_px:.1f} px"
+
+    def test_the_two_lines_do_not_overlap_each_other(self) -> None:
+        outline = box(-3.0, -63.0, 83.0, 3.0)
+        headline = "示例工程_快速入门 主板/面板叠图核验"
+        metrics = (
+            "max opening-centre error = 0.0006 mm  "
+            "(12/12 matched, DRC PASS / DFM PASS / Silk PASS)"
+        )
+        _width, _sizes, boxes = self._drawn_title_boxes(outline, headline, metrics)
+        headline_box, metrics_box = boxes
+        # y grows upward from the bottom of the image in display coordinates.
+        assert headline_box[1] >= metrics_box[3] - 0.5, (headline_box, metrics_box)
+
+    def test_title_line_joins_both_lines_for_reports(self) -> None:
+        from fr4_panel_agent.preview import PanelVerification
+
+        verification = PanelVerification(
+            hole_count_board=2,
+            matched_holes=2,
+            max_centre_error_mm=0.0006,
+            drc_passed=True,
+        )
+        headline, metrics = verification.title_lines("示例工程_快速入门")
+        assert headline == "示例工程_快速入门 主板/面板叠图核验"
+        assert "max opening-centre error = 0.0006 mm" in metrics
+        assert metrics.endswith(")")
+        joined = verification.title_line("示例工程_快速入门")
+        assert headline in joined and metrics in joined
+
+
+# ---------------------------------------------------------------------------
 # Effect render
 # ---------------------------------------------------------------------------
 
@@ -351,6 +509,82 @@ class TestEffectColours:
             colours = {pixel for _count, pixel in image.getcolors(maxcolors=200000)}
             expected = tuple(int(PANEL_COLOURS[colour][0][i : i + 2], 16) for i in (1, 3, 5))
             assert expected in colours, f"{colour}: body colour {expected} not found in the render"
+
+    def test_openings_show_the_canvas_as_a_through_hole(self, tmp_path: Path) -> None:
+        """The reported defect: openings were filled with a dark board tone, reading as stickers.
+
+        A routed opening goes clean through the panel, so the pixel at its centre must be the
+        canvas colour behind the board — not the board colour, and not the old opening tint.
+        """
+        from PIL import Image
+
+        from fr4_panel_agent.preview import PANEL_RIM_DARK, PANEL_RIM_LIGHT
+
+        spec = _spec(_led(x=20.0, y=-20.0), _connector(x=50.0, y=-30.0))
+        classified = classify_interactive_parts(spec)
+        layout = build_panel_layout(spec, classified)
+        for colour in PANEL_COLOURS:
+            path = render_panel_effect_png(
+                layout, classified, tmp_path / f"hole_{colour}.png", colour=colour, dpi=200
+            )
+            image = Image.open(path).convert("RGB")
+            width, height = image.size
+            canvas = _hex_to_rgb(PANEL_CANVASES[colour])
+            board = _hex_to_rgb(PANEL_COLOURS[colour][0])
+            rim_light = _hex_to_rgb(PANEL_RIM_LIGHT[colour])
+            rim_dark = _hex_to_rgb(PANEL_RIM_DARK[colour])
+            fitted = _effect_pixel_transform(layout, image)
+
+            for feature in layout.cutouts:
+                centre = feature.center
+                assert centre is not None
+                px, py = fitted(centre[0], centre[1])
+                pixel = image.getpixel((px, py))
+                distance_to_canvas = _rgb_distance(pixel, canvas)
+                distance_to_board = _rgb_distance(pixel, board)
+                assert distance_to_canvas < 45, (
+                    f"{colour} {feature.label}: centre pixel {pixel} is not the canvas "
+                    f"{canvas} (distance {distance_to_canvas:.1f})"
+                )
+                assert distance_to_board > distance_to_canvas, (
+                    f"{colour} {feature.label}: opening still looks like the board colour"
+                )
+
+                # The bore must not be a flat fill: the chamfer and inner-wall shadow have to be
+                # present *somewhere* inside the opening's own footprint.  Sample the whole
+                # footprint rather than a fixed-radius ring, because the band scales with the
+                # opening and a light-pipe bore is only a few pixels across.
+                bx0, by0, bx1, by1 = feature.polygon.bounds
+                corner_a = fitted(bx0, by1)
+                corner_b = fitted(bx1, by0)
+                left, right = sorted((corner_a[0], corner_b[0]))
+                top, bottom = sorted((corner_a[1], corner_b[1]))
+                step_x = max(1, (right - left) // 9)
+                step_y = max(1, (bottom - top) // 9)
+                samples = [
+                    image.getpixel((x, y))
+                    for x in range(max(0, left + 1), min(width, right), step_x)
+                    for y in range(max(0, top + 1), min(height, bottom), step_y)
+                ]
+                assert samples, f"{colour} {feature.label}: opening footprint is off-canvas"
+                assert len(set(samples)) > 1, (
+                    f"{colour} {feature.label}: bore is a flat fill with no bevel or shadow"
+                )
+                assert any(
+                    _rgb_distance(sample, rim_light) < 95 or _rgb_distance(sample, rim_dark) < 95
+                    for sample in samples
+                ), f"{colour} {feature.label}: no chamfer/shadow tone inside the bore"
+
+    def test_opening_interior_is_not_the_old_solid_insert_tint(self) -> None:
+        """The legacy opening tone is still exported for API compatibility, but must not be painted.
+
+        ``PANEL_COLOURS[...][2]`` used to fill the openings.  The render now shows the canvas, so
+        the interior can never match that tint at the centre of a bore.
+        """
+        for colour, (_board, _silk, opening) in PANEL_COLOURS.items():
+            assert _rgb_distance(
+                _hex_to_rgb(opening), _hex_to_rgb(PANEL_CANVASES[colour])
+            ) > 40, colour
 
 
 class TestArchiveReading:

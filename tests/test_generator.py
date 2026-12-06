@@ -35,6 +35,9 @@ from fr4_panel_agent.generator import (
 BOARD_555 = Path("C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/呼吸灯板-555.eprj3")
 needs_555 = pytest.mark.skipif(not BOARD_555.exists(), reason="555 project not present")
 
+#: The editor's project root: integration builds land here and are cleaned up from here.
+PROJECT_ROOT = Path("C:/Users/Admin/Documents/LCEDA-Pro/projects")
+
 
 # ---------------------------------------------------------------------------
 # Synthetic fixtures
@@ -362,6 +365,14 @@ class TestGenerationRoundTrip:
     @pytest.fixture(scope="class")
     @staticmethod
     def generated(tmp_path_factory) -> dict:
+        """Build one throwaway panel, then remove its editor project folder afterwards.
+
+        The editor can only create projects inside its own project root, so a test build leaves a
+        real ``fr4-test-*`` folder beside the user's projects.  The teardown removes exactly that
+        folder (see :func:`conftest.remove_scratch_project`), never a delivered or user-owned
+        project.
+        """
+        from conftest import remove_scratch_project
         from fr4_panel_agent.generator import generate_panel_project
 
         out = tmp_path_factory.mktemp("panel_out")
@@ -370,7 +381,16 @@ class TestGenerationRoundTrip:
         layout = build_panel_layout(spec, classified)
         name = f"fr4-test-{_stable_suffix(str(out))}"
         project = generate_panel_project(layout, out, friendly_name=name)
-        return {"layout": layout, "classification": classified, "spec": spec, "project": project, "out": out}
+        try:
+            yield {
+                "layout": layout,
+                "classification": classified,
+                "spec": spec,
+                "project": project,
+                "out": out,
+            }
+        finally:
+            remove_scratch_project(project, project_root=PROJECT_ROOT)
 
     def test_project_was_created_on_disk(self, generated) -> None:
         project = generated["project"]

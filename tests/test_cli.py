@@ -14,6 +14,9 @@ import pytest
 from fr4_panel_agent.cli import COLOUR_CHOICES, main
 from fr4_panel_agent.generator import _stable_suffix
 
+#: The editor's project root: integration builds land here and are cleaned up from here.
+PROJECT_ROOT = Path("C:/Users/Admin/Documents/LCEDA-Pro/projects")
+
 
 class TestArguments:
     def test_requires_a_subcommand(self) -> None:
@@ -74,6 +77,8 @@ class TestBuildEndToEnd:
     @pytest.fixture(scope="class")
     @staticmethod
     def report(tmp_path_factory):
+        """Run the whole CLI pipeline once, then remove the throwaway editor project folder."""
+        from conftest import remove_scratch_project
         from fr4_panel_agent.cli import build
 
         board = Path(
@@ -83,7 +88,11 @@ class TestBuildEndToEnd:
             pytest.skip("555 project not present")
         out = tmp_path_factory.mktemp("cli_build")
         name = f"fr4-cli-{_stable_suffix(str(out))}"
-        return build(board, out, colour="black", friendly_name=name)
+        report = build(board, out, colour="black", friendly_name=name)
+        try:
+            yield report
+        finally:
+            remove_scratch_project(report, project_root=PROJECT_ROOT)
 
     def test_acceptance_is_ok(self, report) -> None:
         assert report["acceptance"]["ok"] is True
@@ -119,3 +128,70 @@ class TestBuildEndToEnd:
         archive = Path(report["project"]["gerber_path"])
         assert archive.exists()
         assert archive.stat().st_size > 1_000
+
+
+class TestScratchProjectCleanup:
+    """The integration teardown must delete its own throwaway project and nothing else."""
+
+    @staticmethod
+    def _make(root: Path, name: str) -> Path:
+        path = root / name
+        (path / "pcb").mkdir(parents=True)
+        (path / f"{name}.eprj3").write_text("{}", encoding="utf-8")
+        return path
+
+    def test_removes_the_throwaway_project_it_created(self, tmp_path: Path) -> None:
+        from conftest import remove_scratch_project
+
+        scratch = self._make(tmp_path, "fr4-test-12345")
+        remove_scratch_project({"project": {"project_path": str(scratch)}}, project_root=tmp_path)
+        assert not scratch.exists()
+
+    def test_removes_a_project_object_like_generate_returns(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        from conftest import remove_scratch_project
+
+        scratch = self._make(tmp_path, "fr4-verify-999")
+        remove_scratch_project(SimpleNamespace(project_path=scratch), project_root=tmp_path)
+        assert not scratch.exists()
+
+    def test_never_removes_a_delivered_panel_project(self, tmp_path: Path) -> None:
+        from conftest import remove_scratch_project
+
+        for name in ("fr4-panel-555", "fr4-panel-quickstart", "fr4-panel-555-100x64"):
+            delivered = self._make(tmp_path, name)
+            remove_scratch_project({"project_path": str(delivered)}, project_root=tmp_path)
+            assert delivered.exists(), f"{name} must never be deleted"
+
+    def test_never_removes_a_user_project(self, tmp_path: Path) -> None:
+        from conftest import remove_scratch_project
+
+        user_board = self._make(tmp_path, "呼吸灯板-555")
+        remove_scratch_project({"project_path": str(user_board)}, project_root=tmp_path)
+        assert user_board.exists()
+
+    def test_never_removes_a_path_outside_the_project_root(self, tmp_path: Path) -> None:
+        from conftest import remove_scratch_project
+
+        root = tmp_path / "projects"
+        root.mkdir()
+        outside = self._make(tmp_path, "fr4-test-outside")
+        remove_scratch_project({"project_path": str(outside)}, project_root=root)
+        assert outside.exists()
+
+    def test_never_removes_a_nested_path_below_the_project_root(self, tmp_path: Path) -> None:
+        """Only a *direct child* of the project root may be removed, not a descendant."""
+        from conftest import remove_scratch_project
+
+        nested = tmp_path / "parent" / "fr4-test-nested"
+        nested.mkdir(parents=True)
+        remove_scratch_project({"project_path": str(nested)}, project_root=tmp_path)
+        assert nested.exists()
+
+    def test_a_missing_or_unknown_project_is_a_no_op(self, tmp_path: Path) -> None:
+        from conftest import remove_scratch_project
+
+        remove_scratch_project(None, project_root=tmp_path)
+        remove_scratch_project({}, project_root=tmp_path)
+        remove_scratch_project({"project_path": str(tmp_path / "gone")}, project_root=tmp_path)

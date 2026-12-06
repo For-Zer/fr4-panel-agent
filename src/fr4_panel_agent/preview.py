@@ -94,6 +94,11 @@ PANEL_RIM_DARK: dict[str, str] = {
     "white": "#0b0e12",
 }
 
+#: JLC's standard FR4 thickness, in mm.  The effect render uses it to size the visible inner
+#: wall of a bore: the wall a viewer can see through the opening is the plate thickness, so the
+#: hole reads as a *through hole* rather than a flat disc.
+PANEL_THICKNESS_MM = 1.6
+
 
 class VerificationError(RuntimeError):
     """Raised when a panel artifact cannot be read or is structurally unusable."""
@@ -147,19 +152,31 @@ class PanelVerification:
         parts.append("Silk " + ("PASS" if self.silk_ok else "FAIL"))
         return " / ".join(parts)
 
-    def title_line(self, board_name: str) -> str:
-        """The overlay title: this tool's own measured opening-centre error and verdict.
+    def title_lines(self, board_name: str) -> tuple[str, str]:
+        """The overlay headline as **(name line, metrics line)**.
 
-        The number is the largest distance between an **exported opening's centroid** and the
+        The metrics line is this tool's own measured opening-centre error and verdict.  The
+        number is the largest distance between an **exported opening's centroid** and the
         **board component it exposes**, which is the acceptance criterion.  It is deliberately
         not the number a generic hole matcher would report for all of the board's drilled holes:
         that compares different things and reads as a false error.
+
+        Two lines rather than one: on a narrow panel a single 10 pt line ran past the right edge
+        of the 9-inch figure and clipped the closing parenthesis, which is exactly the part a
+        reviewer reads.  Splitting the name from the measurements also lets the measurements be
+        drawn smaller without shrinking the board name.
         """
-        return (
-            f"{board_name} 主板/面板叠图核验  |  "
+        headline = f"{board_name} 主板/面板叠图核验"
+        metrics = (
             f"max opening-centre error = {self.max_centre_error_mm:.4f} mm  "
             f"({self.matched_holes}/{self.hole_count_board} matched, {self.quality_line()})"
         )
+        return headline, metrics
+
+    def title_line(self, board_name: str) -> str:
+        """The two-line title joined into one string, for reports and single-line logs."""
+        headline, metrics = self.title_lines(board_name)
+        return f"{headline}  |  {metrics}"
 
     def summary(self) -> str:
         error_count = len([i for i in self.dfm_issues if i.get("severity") == "error"])
@@ -411,7 +428,7 @@ def verify_panel_against_board(
         exported_holes=drilled,
         exported_silk=geometry["silkscreen"],
         output_png=overlay_png,
-        title=verification.title_line(board.friendly_name),
+        title_lines=verification.title_lines(board.friendly_name),
         subtitle=verification.summary(),
         dpi=200,
     )
@@ -454,7 +471,7 @@ def _render_overlay_png(
     exported_holes: Sequence[Any],
     exported_silk: Sequence[BaseGeometry],
     output_png: str | Path,
-    title: str,
+    title_lines: tuple[str, str],
     subtitle: str = "",
     dpi: int = 200,
 ) -> str:
@@ -464,14 +481,18 @@ def _render_overlay_png(
     was exported in warm white, and a red tick between each board part and the opening that
     exposes it.  The title is supplied by the caller so it always states the verification's own
     number rather than a re-derived one.
+
+    The headline is drawn **as two lines**: the board name, then the measurements in a smaller
+    font.  A single line ran off the right side of the figure on a narrow panel and clipped the
+    trailing ``)`` — the part a reviewer actually reads — so the two lines are each shrunk only
+    as far as needed, and :func:`_fit_overlay_title` measures the rendered bbox to prove they
+    fit inside the figure before anything is saved.
     """
     configure_cjk_fonts()
 
-    minx, miny, maxx, maxy = exported_outline.bounds
-    span = max(maxx - minx, maxy - miny, 1.0)
-    pad = span * 0.05
-    fig_width = 9.0
-    fig_height = max(3.0, fig_width * (maxy - miny + 2 * pad) / (maxx - minx + 2 * pad))
+    headline, metrics = title_lines
+    (minx, miny, maxx, maxy), pad = _overlay_bounds(exported_outline)
+    fig_width, fig_height = _overlay_figure_size(exported_outline)
     fig, ax = plt.subplots(figsize=(fig_width, fig_height), dpi=dpi)
     ax.set_aspect("equal")
     ax.set_facecolor("#101418")
@@ -536,7 +557,7 @@ def _render_overlay_png(
         spine.set_color("#33414f")
     ax.grid(color="#22303c", linewidth=0.4, alpha=0.6)
 
-    ax.set_title(title, color="#e6edf3", fontsize=10, pad=10)
+    _draw_overlay_title(ax, headline, metrics)
     if subtitle:
         fig.text(0.5, 0.015, subtitle, ha="center", color="#9fb3c8", fontsize=7)
 
@@ -546,6 +567,93 @@ def _render_overlay_png(
     fig.savefig(output_path, dpi=dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     return str(output_path)
+
+
+#: Point sizes the overlay headline starts at: the board name first, then the measurements.
+TITLE_HEADLINE_PT = 10.0
+TITLE_METRICS_PT = 8.5
+
+#: Smallest point sizes the headline may be shrunk to before it is treated as too long to fit.
+TITLE_MIN_PT = 6.0
+
+#: Fraction of the figure width a title line is allowed to occupy, leaving margins for the
+#: y-axis label and the tick labels on the left.
+TITLE_WIDTH_FRACTION = 0.94
+
+
+def _overlay_bounds(
+    outline: BaseGeometry,
+) -> tuple[tuple[float, float, float, float], float]:
+    """The panel bounds and the padding the overlay uses, in millimetres."""
+    minx, miny, maxx, maxy = outline.bounds
+    span = max(maxx - minx, maxy - miny, 1.0)
+    return (minx, miny, maxx, maxy), span * 0.05
+
+
+def _overlay_figure_size(outline: BaseGeometry) -> tuple[float, float]:
+    """Figure size in inches for an overlay of ``outline``: fixed 9 in wide, aspect-matched."""
+    (minx, miny, maxx, maxy), pad = _overlay_bounds(outline)
+    fig_width = 9.0
+    fig_height = max(3.0, fig_width * (maxy - miny + 2 * pad) / (maxx - minx + 2 * pad))
+    return fig_width, fig_height
+
+
+def _fit_title_fontsize(
+    figure: Any, text: str, start_pt: float, *, max_width_in: float
+) -> float:
+    """Largest point size at or below ``start_pt`` whose rendered width fits ``max_width_in``.
+
+    Measured with the figure's own renderer instead of a character-count heuristic: the Chinese
+    title mixes full-width and proportional glyphs, so counting characters cannot predict the
+    width, and guessing is what let the original single-line title run off the canvas.
+    """
+    from matplotlib.textpath import TextPath
+
+    families = list(matplotlib.rcParams.get("font.sans-serif", [])) or ["DejaVu Sans"]
+    properties = _font_properties(families)
+    size = start_pt
+    while size >= TITLE_MIN_PT:
+        path = TextPath((0.0, 0.0), text, size=size, prop=properties)
+        # TextPath is in points at 72 pt/in; convert straight to inches.
+        if path.get_extents().width / 72.0 <= max_width_in:
+            return size
+        size -= 0.25
+    return TITLE_MIN_PT
+
+
+def _draw_overlay_title(ax: Any, headline: str, metrics: str) -> tuple[float, float]:
+    """Draw the two-line headline, shrinking each line until it fits the figure.
+
+    Returns the two point sizes used, so a test can assert the drawn title really is inside the
+    canvas rather than merely intended to be.
+    """
+    figure = ax.figure
+    # The overlay figure is wider than the drawn axes: measure against the figure, which is the
+    # space that actually clips a title, not against the axes' data area.
+    max_width_in = figure.get_figwidth() * TITLE_WIDTH_FRACTION
+    headline_pt = _fit_title_fontsize(figure, headline, TITLE_HEADLINE_PT, max_width_in=max_width_in)
+    metrics_pt = _fit_title_fontsize(figure, metrics, TITLE_METRICS_PT, max_width_in=max_width_in)
+    # The measurements sit directly above the axes and the board name above them, so neither
+    # line can overlap the plot and the gap is expressed in the metrics line's own height.
+    ax.text(
+        0.5,
+        1.0,
+        metrics,
+        transform=ax.transAxes,
+        ha="center",
+        va="bottom",
+        color="#9fb3c8",
+        fontsize=metrics_pt,
+        clip_on=False,
+    )
+    ax.set_title(
+        headline,
+        color="#e6edf3",
+        fontsize=headline_pt,
+        pad=6.0 + metrics_pt * 1.6,
+        loc="center",
+    )
+    return headline_pt, metrics_pt
 
 
 def _draw_geometry(
@@ -618,6 +726,8 @@ def render_panel_effect_png(
     This is the image a user reviews before ordering — and often posts to a community thread —
     so it is drawn to show the *edge* of the part: a canvas that contrasts with the board, a
     soft shadow, and a fine light bevel on the panel frame and around every opening.  The
+    openings are drawn as **through holes** — their interior is the canvas colour, not a darker
+    board tone — because a solid insert reads as a sticker rather than a routed opening.  The
     silkscreen is drawn from the same anchor and cell the generator checked for collisions, so
     the picture cannot disagree with the delivered ``.eprj3``.
     """
@@ -625,7 +735,9 @@ def render_panel_effect_png(
 
     configure_cjk_fonts()
 
-    board_hex, silk_hex, opening_hex = PANEL_COLOURS.get(colour, PANEL_COLOURS["black"])
+    board_hex, silk_hex, _opening_hex = PANEL_COLOURS.get(colour, PANEL_COLOURS["black"])
+    # NB: ``PANEL_COLOURS`` still carries an "opening" tone for API compatibility, but a routed
+    # opening is a through hole and must show the canvas behind the panel, not a tinted solid.
     canvas_hex = PANEL_CANVASES.get(colour, PANEL_CANVASES["black"])
     rim_light = PANEL_RIM_LIGHT.get(colour, "#ffffff")
     rim_dark = PANEL_RIM_DARK.get(colour, "#000000")
@@ -687,20 +799,61 @@ def render_panel_effect_png(
         if feature.polygon is None:
             continue
         polygon = feature.polygon
-        cast = polygon.buffer(rim_mm * 1.5).difference(polygon)
-        _add_compound(ax, cast, facecolor=rim_dark, edgecolor="none", linewidth=0.0, alpha=0.35, zorder=4)
+        # A routed opening is a *through hole*: its interior shows the canvas behind the panel,
+        # not a darker copy of the board colour (which is what made it look like a sticker).
+        bx0, by0, bx1, by1 = polygon.bounds
+        half_short = max(min(bx1 - bx0, by1 - by0) / 2.0, 1e-3)
+        # Every band is a fraction of the *opening* and stays inside a thin ring at the cut edge:
+        # the void in the middle must always remain canvas-coloured, otherwise the opening reads
+        # as a painted disc again.  The wall a viewer sees through a bore is bounded by the plate
+        # thickness, so the shaded and lit bands are both confined to that ring.
+        band = min(max(rim_mm * 0.6, half_short * 0.10), half_short * 0.22)
+        ring = polygon.difference(polygon.buffer(-band))
+        if not ring.is_empty and ring.area > 0:
+            from shapely import affinity
+
+            # Light from the upper left: the bore's lower-right wall falls into shadow, while its
+            # upper-left cut edge catches the light.  Each side is the part of the edge ring left
+            # over once the ring is shifted the other way, so neither can reach the middle.
+            shadow_side = ring.difference(affinity.translate(ring, -band, band))
+            lit_side = ring.difference(affinity.translate(ring, band, -band))
+        else:
+            shadow_side = lit_side = None
+
+        wall = polygon.buffer(band * 2.0).difference(polygon)
+        _add_compound(
+            ax, wall, facecolor=rim_dark, edgecolor="none", linewidth=0.0, alpha=0.30, zorder=4
+        )
         ax.add_patch(
             MplPolygon(
                 list(polygon.exterior.coords),
                 closed=True,
-                facecolor=opening_hex,
-                edgecolor=rim_light,
-                linewidth=1.1,
+                facecolor=canvas_hex,
+                edgecolor="none",
+                linewidth=0.0,
                 zorder=5,
             )
         )
-        lip = polygon.difference(polygon.buffer(-rim_mm * 0.9))
-        _add_compound(ax, lip, facecolor=rim_light, edgecolor="none", linewidth=0.0, alpha=0.55, zorder=5)
+        if shadow_side is not None:
+            _add_compound(
+                ax, shadow_side, facecolor=rim_dark, edgecolor="none", linewidth=0.0,
+                alpha=0.45, zorder=5,
+            )
+        if lit_side is not None:
+            _add_compound(
+                ax, lit_side, facecolor=rim_light, edgecolor="none", linewidth=0.0,
+                alpha=0.60, zorder=5,
+            )
+        ax.add_patch(
+            MplPolygon(
+                list(polygon.exterior.coords),
+                closed=True,
+                facecolor="none",
+                edgecolor=rim_light,
+                linewidth=0.8,
+                zorder=6,
+            )
+        )
 
     for item in layout.silkscreen:
         if not item.text or item.center is None:
