@@ -45,6 +45,7 @@ def build(
     margin_mm: float | None = None,
     add_pilots: bool = True,
     title: str | None = None,
+    merge_close_cutouts: bool = True,
 ) -> dict[str, Any]:
     """Run the whole panel pipeline and write the report + images into ``out_dir``."""
     out_path = Path(out_dir)
@@ -58,6 +59,7 @@ def build(
         margin_mm=margin_mm if margin_mm is not None else 3.0,
         add_pilots=add_pilots,
         silk_title=title,
+        merge_close_cutouts=merge_close_cutouts,
     )
 
     project = generate_panel_project(
@@ -133,6 +135,14 @@ def main(argv: list[str] | None = None) -> int:
     build_cmd.add_argument("--name", default=None, help="panel project friendly name")
     build_cmd.add_argument("--margin-mm", type=float, default=None, help="panel border beyond the board")
     build_cmd.add_argument("--no-pilots", action="store_true", help="do not add fastener pilot holes")
+    build_cmd.add_argument(
+        "--no-merge-close-cutouts",
+        action="store_true",
+        help=(
+            "do not merge openings whose FR4 rib is below the 0.8 mm routable minimum; the "
+            "panel then keeps them separate and DFM reports thin_cutout_bridge"
+        ),
+    )
     build_cmd.add_argument("--title", default=None, help="silkscreen title override")
 
     args = parser.parse_args(argv)
@@ -149,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
             margin_mm=args.margin_mm,
             add_pilots=not args.no_pilots,
             title=args.title,
+            merge_close_cutouts=not args.no_merge_close_cutouts,
         )
     except (ExtractionError, GeneratorError, VerificationError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -166,7 +177,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"standoff          : {report['classification']['standoff_length_mm']:.1f} mm "
           f"(tallest: {report['classification']['tallest_component'] or 'n/a'})")
     print(f"panel             : {panel['width_mm']:.2f} x {panel['height_mm']:.2f} mm, "
-          f"{len(panel['cutouts'])} opening(s), {len(panel['pilots'])} pilot hole(s)")
+          f"{len(panel['cutouts'])} opening(s), {len(panel['pilots'])} "
+          f"pilot hole(s) [{panel.get('pilot_source', 'synthetic_corners')}]")
+    merged = [cutout for cutout in panel["cutouts"] if cutout.get("merged_designators")]
+    if merged:
+        print("merged openings   : " + "; ".join(
+            " + ".join(cutout["merged_designators"]) for cutout in merged
+        ))
     print(f"panel project     : {project['project_path']}")
     print(f"panel gerber      : {project['gerber_path']}")
     print(f"DRC               : {'PASS' if acceptance['drc_passed'] else 'FAIL'}")

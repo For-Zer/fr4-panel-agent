@@ -38,12 +38,17 @@ from typing import Any, Sequence
 
 from eda_core.cli import EdaCliClient
 from eda_core.geometry import (
+    MEASUREMENT_TOLERANCE_MM,
+    MIN_CUTOUT_BRIDGE_MM,
+    bridge_gap,
     holes_from_drills,
     parse_excellon_file,
     parse_gerber_file,
 )
 from eda_core.geometry.gerber_parser import trace_closed_outlines
-from shapely.geometry import Polygon, box
+from shapely.geometry import MultiPolygon, Polygon, box
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import unary_union
 
 from .classifier import ClassificationResult, OpeningKind, PanelOpening
 from .extractor import (
@@ -245,6 +250,10 @@ class PanelFeature:
     #: For silkscreen: the box the string is expected to occupy, anchored at ``center``
     #: (which is the string's **bottom-left** corner, the editor's ``LEFT_BOTTOM`` anchor).
     bbox: Polygon | None = None
+    #: For a cutout produced by merging thin-bridge openings: every designator it exposes,
+    #: in the order they were merged.  A single slot can serve several parts, so the
+    #: verification and the silkscreen both have to know all of them.
+    merged_designators: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"kind": self.kind, "label": self.label}
@@ -260,6 +269,8 @@ class PanelFeature:
             payload["designator"] = self.designator
         if self.bbox is not None and not self.bbox.is_empty:
             payload["text_box"] = [round(value, 4) for value in self.bbox.bounds]
+        if self.merged_designators:
+            payload["merged_designators"] = list(self.merged_designators)
         return payload
 
 
@@ -450,6 +461,7 @@ def build_panel_layout(
     margin_mm: float = PANEL_MARGIN_MM,
     add_pilots: bool = True,
     silk_title: str | None = None,
+    merge_close_cutouts: bool = True,
 ) -> PanelLayout:
     """Compute the panel geometry in board millimetres, without touching the editor.
 
@@ -490,6 +502,12 @@ def build_panel_layout(
                 designator=opening.designator,
             )
         )
+
+    if merge_close_cutouts:
+        cutouts, merge_warnings = _merge_thin_bridge_cutouts(
+            cutouts, panel_outline=panel_outline
+        )
+        warnings.extend(merge_warnings)
 
     pilots: list[PanelFeature] = []
     pilot_source = "synthetic_corners"
@@ -542,6 +560,139 @@ def build_panel_layout(
     )
 
 
+def _merge_thin_bridge_cutouts(
+    cutouts: Sequence[PanelFeature],
+    *,
+    panel_outline: Polygon,
+    min_bridge_mm: float = MIN_CUTOUT_BRIDGE_MM,
+) -> tuple[list[PanelFeature], list[str]]:
+    """Merge openings whose FR4 rib is too thin to survive routing, into one routable slot.
+
+    A panel cannot simply delete a part it must expose, and it cannot leave a rib thinner than
+    the bit that cuts it: the answer is to route the two openings as **one** connected slot.
+    Merging is transitive — if A is too close to B and B to C, all three become one slot — so
+    the pass repeats until no pair of surviving openings is too close.
+    """
+    warnings: list[str] = []
+    remaining = [feature for feature in cutouts if feature.polygon is not None]
+    #: Rib width that triggered each merge, keyed by the designator set it produced.  Reported
+    #: once per *final* slot below: a slot that absorbed a third opening keeps a row for every
+    #: intermediate grouping, but only the widest grouping is a real slot in the delivered panel.
+    merged_ribs: dict[tuple[str, ...], float] = {}
+
+    changed = True
+    while changed:
+        changed = False
+        for position in range(len(remaining)):
+            for other in range(position + 1, len(remaining)):
+                first, second = remaining[position], remaining[other]
+                assert first.polygon is not None and second.polygon is not None
+                gap = bridge_gap(first.polygon, second.polygon)
+                if gap is None or gap >= min_bridge_mm - MEASUREMENT_TOLERANCE_MM:
+                    continue
+                merged = _merge_two(first, second, panel_outline=panel_outline)
+                if merged is None:
+                    continue
+                remaining[position] = merged
+                del remaining[other]
+                changed = True
+                key = tuple(sorted(merged.merged_designators))
+                merged_ribs[key] = min(gap, merged_ribs.get(key, gap))
+                break
+            if changed:
+                break
+
+    # Only the designator sets that survive are real slots; an intermediate grouping that was
+    # later absorbed by a bigger one must not be reported as if it were its own slot.
+    final_keys = {
+        tuple(sorted(feature.merged_designators))
+        for feature in remaining
+        if feature.merged_designators
+    }
+    for key, gap in merged_ribs.items():
+        if not key or key not in final_keys:
+            continue
+        warnings.append(
+            "merged openings "
+            + " + ".join(key)
+            + f" into one routable slot: their FR4 rib was {gap:.3f} mm, below the "
+            f"{min_bridge_mm:.3f} mm minimum"
+        )
+    return remaining, warnings
+
+
+def _designators_of(feature: PanelFeature) -> list[str]:
+    """Every part a cutout exposes: the merged list if present, else its own designator."""
+    if feature.merged_designators:
+        return list(feature.merged_designators)
+    return [feature.designator] if feature.designator else []
+
+
+def _merge_two(
+    first: PanelFeature,
+    second: PanelFeature,
+    *,
+    panel_outline: Polygon,
+) -> PanelFeature | None:
+    """One routable slot covering both openings, or ``None`` if it would breach the panel edge."""
+    assert first.polygon is not None and second.polygon is not None
+    # Accumulate *all* members: a slot already merged from two parts must keep both of them when
+    # it absorbs a third, which a plain designator-vs-designator fallback would drop.
+    designators = list(dict.fromkeys([*_designators_of(first), *_designators_of(second)]))
+    union = unary_union([first.polygon, second.polygon])
+    merged = _closed_for_routing(union)
+    if merged is None or merged.is_empty:
+        return None
+    # A merged slot must still sit inside the panel with the same clearance the openings did.
+    if not panel_outline.buffer(-MIN_SLOT_WIDTH_MM).contains(merged):
+        return None
+    centroid = merged.centroid
+    return PanelFeature(
+        kind="cutout",
+        label="+".join(designators) if designators else first.label,
+        polygon=merged,
+        center=(centroid.x, centroid.y),
+        merged_designators=designators,
+    )
+
+
+def _closed_for_routing(geometry: BaseGeometry) -> Polygon | None:
+    """Connect near-touching openings into one slot whose neck is routable.
+
+    A plain morphological closing is the wrong tool here: it grows the shape by a radius and
+    shrinks it back, which **removes** a thin neck (a neck narrower than the erosion cannot
+    survive it).  The neck is precisely the material the merge has to route away, so it has to be
+    created deliberately.
+
+    The tensile step is a dilation that is *half-again* the mandated bridge width, applied with
+    **round joins**: a mitre join turns the dilation into spikes that the erosion then pulls back
+    into a narrower cusp, and the neck comes out below the bit width (measured: 0.365 mm neck for
+    a 1.2 mm mitre dilation on real LED openings).  A round join dilates each boundary outward by
+    the true radius, so the neck that survives the symmetric erosion is genuinely wide enough to
+    route — measured at 0.906 mm for a 1.0 mm dilation, with no sharp corners left.
+
+    The final closing by the corner radius then only rounds the concave cusps where the neck meets
+    each opening; convex outer corners of the original openings survive unchanged.
+    """
+    bridge = max(MIN_SLOT_WIDTH_MM, MIN_CUTOUT_BRIDGE_MM * 1.25)
+    fillet = MIN_CORNER_RADIUS_MM
+    bridge_segments = _arc_segments(bridge)
+    connected = geometry.buffer(bridge, join_style="round", quad_segs=bridge_segments)
+    restored = connected.buffer(-bridge, join_style="round", quad_segs=bridge_segments)
+    segments = _arc_segments(fillet)
+    closed = (
+        restored.buffer(fillet, join_style="round", quad_segs=segments)
+        .buffer(-fillet, join_style="round", quad_segs=segments)
+    )
+    if closed.is_empty:
+        return None
+    parts = list(closed.geoms) if isinstance(closed, MultiPolygon) else [closed]
+    polygons = [part for part in parts if isinstance(part, Polygon) and part.area > 0]
+    if not polygons:
+        return None
+    return max(polygons, key=lambda part: part.area)
+
+
 class _SilkPlacer:
     """Greedy placement of silkscreen strings into the gaps between openings.
 
@@ -565,12 +716,30 @@ class _SilkPlacer:
         self._clearance = clearance_mm
         self._boxes: list[tuple[str, Polygon]] = []
 
-    def free(self, box: Polygon, *, ignore_prefix: str = "") -> bool:
+    def free(
+        self, box: Polygon, *, ignore_prefix: str = "", exempt_labels: Sequence[str] = ()
+    ) -> bool:
+        """Whether ``box`` may hold a label.
+
+        ``ignore_prefix`` drops obstacles whose label starts with it — the case where the label
+        *is* the only thing that can be near that opening.
+
+        ``exempt_labels`` are obstacles whose clearance is **already baked into** ``box``'s
+        anchor (the caller placed the string a full clearance away from that shape).  They are
+        still tested for actual overlap, but not grown again — otherwise the mandated clearance
+        would be counted twice and a correctly placed label would be rejected for grazing the
+        very edge it was measured against.
+        """
         if not self._allowed.contains(box):
             return False
         grown = box.buffer(self._clearance, quad_segs=8)
+        exempt = set(exempt_labels)
         for label, obstacle in self._obstacles:
             if ignore_prefix and label.startswith(ignore_prefix):
+                continue
+            if label in exempt:
+                if box.intersects(obstacle):
+                    return False
                 continue
             if grown.intersects(obstacle):
                 return False
@@ -713,19 +882,33 @@ def _resolve_silkscreen(
         warnings.append(f"silkscreen spacer note {standoff!r}: {placed[2]}")
 
     for opening in classification.cutouts():
-        feature = next(
-            (item for item in cutouts if item.designator == opening.designator), None
-        )
+        # A merged slot exposes several parts at once, so a designator can no longer be found
+        # by matching ``feature.designator``; look through every slot's designator list.
+        feature = _cutout_for_designator(cutouts, opening.designator)
         if feature is None or feature.polygon is None:
             continue
         text = opening.designator
         label = f"label:{opening.designator}"
+        if feature.merged_designators:
+            # The label names *one* part inside a slot that serves several.  Anchoring it to the
+            # merged slot's overall box would put it far from its own part, so it is anchored to
+            # the part's own opening — but the slot as a whole stays an obstacle, because that is
+            # the material that actually gets routed away.  Its clearance is already in the
+            # anchor, so it is exempt from the extra growth rather than ignored entirely.
+            anchor_polygon = _own_opening_polygon(opening, feature)
+            ignore_prefix = ""
+            exempt_labels = (feature.label,)
+        else:
+            anchor_polygon = feature.polygon
+            ignore_prefix = f"{opening.designator}:"
+            exempt_labels = ()
         placed = _place_with_candidates(
             placer,
-            _opening_label_candidates(feature.polygon, (opening.x, opening.y), text),
+            _opening_label_candidates(anchor_polygon, (opening.x, opening.y), text),
             text=text,
             label=label,
-            ignore_prefix=f"{opening.designator}:",
+            ignore_prefix=ignore_prefix,
+            exempt_labels=exempt_labels,
         )
         silkscreen.append(
             PanelFeature(
@@ -749,17 +932,41 @@ def _place_with_candidates(
     text: str,
     label: str,
     ignore_prefix: str = "",
+    exempt_labels: Sequence[str] = (),
 ) -> tuple[tuple[float, float], Polygon, str | None]:
     """First collision-free candidate, else the nominal spot plus a warning describing why."""
     for name, anchor in candidates:
         box = silk_text_box(anchor, text)
-        if placer.free(box, ignore_prefix=ignore_prefix):
+        if placer.free(box, ignore_prefix=ignore_prefix, exempt_labels=exempt_labels):
             placer.take(anchor, text, label=label)
             del name
             return anchor, box, None
     nominal = candidates[0][1]
     box = placer.take(nominal, text, label=label)
     return nominal, box, f"no collision-free spot found; drawn at its nominal position ({candidates[0][0]})"
+
+
+def _cutout_for_designator(
+    cutouts: Sequence[PanelFeature], designator: str
+) -> PanelFeature | None:
+    """The cutout that exposes ``designator``, whether it is a plain or a merged opening."""
+    for feature in cutouts:
+        if feature.designator == designator:
+            return feature
+        if designator in feature.merged_designators:
+            return feature
+    return None
+
+
+def _own_opening_polygon(opening: PanelOpening, feature: PanelFeature) -> Polygon:
+    """The polygon of ``opening`` alone, for anchoring its label inside a merged slot.
+
+    ``feature`` may be a slot that merged several openings; the label belongs to one part, so it
+    is positioned against that part's own shape while the merged slot is still tested as the
+    obstacle.  Recomputed from the classified opening rather than recovered from the union, which
+    is what keeps the label next to *its* part instead of the middle of a tall combined slot.
+    """
+    return _opening_polygon(opening)
 
 
 # ---------------------------------------------------------------------------

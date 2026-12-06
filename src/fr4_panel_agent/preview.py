@@ -23,6 +23,7 @@ tofu.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -221,33 +222,58 @@ def _match_openings_to_components(
     exported_cutouts: Sequence[Polygon],
     *,
     search_radius_mm: float = 3.0,
+    merged_part_centres: Sequence[tuple[float, float]] = (),
 ) -> tuple[list[tuple[str, tuple[float, float], tuple[float, float], float]], list[str], list[tuple[float, float]]]:
-    """Pair each interactive component with the exported opening meant to expose it.
+    """Pair each interactive component with the exported opening that exposes it.
 
-    The acceptance question is *"is the opening exactly over the part it serves?"*, so the
-    comparison is between the **centre of the exported cutout** (read back out of the panel
-    Gerber, not taken from the generator's intent) and the **board component's position**.
-    That is what makes this an artifact-level check: a drawing or unit-conversion bug moves
-    the exported ring and the error appears here.
+    The acceptance question is *"is the opening in the right place for the part it serves?"*.
+    Two relations are legitimate, and a panel may contain both:
+
+    * **one opening, one part** — the part's position is compared with the opening's centroid,
+      which is the original (and strictest) reading: a drawing or unit-conversion bug moves the
+      ring and the 0.3 mm error appears here;
+    * **one opening, several parts** — the generator may merge openings whose FR4 rib was too
+      thin to route, so a single slot deliberately covers several parts.  Comparing each part to
+      that slot's centroid would report a fake offset of half the slot, so a part the layout
+      **declared as merged** is scored by its distance to the slot's edge (zero when it is well
+      inside).  The merged membership comes from the layout, never inferred from geometry:
+      inferring it would silently forgive a genuinely shifted opening that merely happens to be
+      wide enough to contain its part.
+
+    An opening may serve several parts but is never double-counted: once claimed by a part that
+    is *not* a declared merge member, it leaves the pool.
 
     Returns ``(matches, unmatched_designators, unmatched_openings)`` where each match is
     ``(designator, component_xy, opening_xy, error_mm)``.
     """
+    merged_centres = list(merged_part_centres)
     remaining = list(exported_cutouts)
+    #: Which opening each listed part was matched to, by index into ``remaining``.
     matches: list[tuple[str, tuple[float, float], tuple[float, float], float]] = []
+    matched_indices: list[int] = []
     unmatched: list[str] = []
+    #: A merged slot serves every part that declares it, so it stays available.  Any other
+    #: opening serves exactly one part and is retired on first use — otherwise a part with no
+    #: opening of its own could silently "share" its neighbour's and be reported as matched.
+    shared_indices: set[int] = set()
     for component in components:
+        inside_merged = _in_merged_region(component, merged_centres)
         best_index = -1
         best_error = float("inf")
         for index, polygon in enumerate(remaining):
-            centroid = polygon.centroid
-            error = ((centroid.x - component.x) ** 2 + (centroid.y - component.y) ** 2) ** 0.5
+            if index in matched_indices and index not in shared_indices:
+                continue
+            error = _component_opening_error(
+                polygon, component, inside_merged_slot=inside_merged
+            )
             if error < best_error:
                 best_error = error
                 best_index = index
         if best_index >= 0 and best_error <= search_radius_mm:
-            polygon = remaining.pop(best_index)
+            polygon = remaining[best_index]
             centroid = polygon.centroid
+            if inside_merged:
+                shared_indices.add(best_index)
             matches.append(
                 (
                     component.designator,
@@ -256,10 +282,76 @@ def _match_openings_to_components(
                     best_error,
                 )
             )
+            matched_indices.append(best_index)
         else:
             unmatched.append(component.designator)
-    leftovers = [(polygon.centroid.x, polygon.centroid.y) for polygon in remaining]
+
+    # An opening is "served" when at least one listed part was matched to it.  A merged slot is
+    # legitimately matched by several parts, so counting distinct openings — not matches — is what
+    # tells a genuinely unused opening from a shared one.
+    used = set(matched_indices)
+    leftovers = [
+        (polygon.centroid.x, polygon.centroid.y)
+        for index, polygon in enumerate(remaining)
+        if index not in used
+    ]
     return matches, unmatched, leftovers
+
+
+#: A component counts as a merge member when it sits within this distance of a declared merged
+#: component centre (the same part, possibly reported a hair differently between layout and board).
+_MERGED_PART_TOLERANCE_MM = 0.05
+
+
+def _in_merged_region(
+    component: Any, merged_centres: Sequence[tuple[float, float]]
+) -> bool:
+    """Whether this component is one the layout folded into a merged opening."""
+    return any(
+        math.dist((component.x, component.y), centre) <= _MERGED_PART_TOLERANCE_MM
+        for centre in merged_centres
+    )
+
+
+def _component_opening_error(
+    polygon: Polygon, component: Any, *, inside_merged_slot: bool
+) -> float:
+    """Distance, in mm, between a component and the opening that exposes it.
+
+    For an ordinary part the opening is supposed to be cut **on** the part, so the error is the
+    distance from the part's centre to the opening's **centroid**: that is what catches a 0.3 mm
+    translation of the ring.  Measuring to the boundary instead would return zero for any part
+    that happens to lie anywhere inside a generously sized opening, hiding exactly the drift this
+    check exists to find.
+
+    For a part the layout declared a member of a merged slot, the opening is *expected* to
+    surround it, so the centroid is meaningless (it sits between the merged parts).  There the
+    error is the distance to the slot's boundary — zero while the part sits inside the routed
+    void, non-zero if the slot misses or barely touches it.
+    """
+    point = Point(component.x, component.y)
+    if inside_merged_slot:
+        return float(polygon.distance(point))
+    centroid = polygon.centroid
+    return math.hypot(centroid.x - component.x, centroid.y - component.y)
+
+
+def _merged_part_centres(
+    layout: PanelLayout, component_lookup: dict[str, Any]
+) -> list[tuple[float, float]]:
+    """Board positions of every part the layout folded into a merged opening.
+
+    The merge decision belongs to the layout, so the matcher is told which parts are expected to
+    share an opening rather than inferring it from geometry — that keeps the one-opening-one-part
+    case strict.
+    """
+    centres: list[tuple[float, float]] = []
+    for feature in layout.cutouts:
+        for designator in feature.merged_designators:
+            component = component_lookup.get(designator)
+            if component is not None:
+                centres.append((component.x, component.y))
+    return centres
 
 
 def _exported_silk_issues(
@@ -351,8 +443,10 @@ def verify_panel_against_board(
     issues = check_panel_dfm(outline, cutouts)
     dfm_issues = [issue.to_dict() for issue in issues]
 
-    # The parts the panel must expose, taken from the classification (not from the layout),
-    # then matched against the openings traced out of the exported archive.
+    # The parts the panel must expose, taken from the classification (not from the layout), then
+    # matched against the openings traced out of the exported archive.  A part that the layout
+    # folded into a merged slot is listed here once per part, not once per slot: the question is
+    # "does every part get exposed", and one slot can answer for two parts.
     exposed = [opening for opening in classification.cutouts() if opening.is_cutout]
     component_lookup = {component.designator: component for component in board.components}
     anchors = [
@@ -361,7 +455,9 @@ def verify_panel_against_board(
         if opening.designator in component_lookup
     ]
     matches, unmatched_designators, leftover_openings = _match_openings_to_components(
-        anchors, cutouts
+        anchors,
+        cutouts,
+        merged_part_centres=_merged_part_centres(layout, component_lookup),
     )
     errors = [match[3] for match in matches]
     max_error = max(errors) if errors else 0.0
@@ -375,10 +471,12 @@ def verify_panel_against_board(
         warnings.append(
             f"{len(leftover_openings)} exported opening(s) serve no interactive component"
         )
-    expected = len(exposed)
-    if len(cutouts) != expected:
+    # The layout may deliberately merge openings, so the exported count is compared with the
+    # openings the *layout* planned rather than with the number of interactive parts.
+    expected_openings = len(layout.cutouts) or len(exposed)
+    if len(cutouts) != expected_openings:
         warnings.append(
-            f"{len(cutouts)} opening(s) exported but {expected} were planned"
+            f"{len(cutouts)} opening(s) exported but {expected_openings} were planned"
         )
 
     # Silkscreen: the generator placed the labels; the archive is what the fab will print.
@@ -413,7 +511,8 @@ def verify_panel_against_board(
             "panel_outline_bounds": [round(value, 4) for value in outline.bounds],
             "layout_outline_bounds": [round(value, 4) for value in layout.outline.bounds],
             "cutout_count_exported": len(cutouts),
-            "cutout_count_expected": expected,
+            "cutout_count_expected": expected_openings,
+            "cutout_count_parts": len(exposed),
             "comparison": "exported cutout centroid vs board component position",
         },
     )

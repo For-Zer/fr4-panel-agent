@@ -94,6 +94,7 @@ def _layout(
     margin_mm: float = 3.0,
     add_pilots: bool = True,
     holes: list[BoardHole] | None = None,
+    merge_close_cutouts: bool = True,
 ) -> PanelLayout:
     spec = _spec(*components)
     if holes is not None:
@@ -109,6 +110,7 @@ def _layout(
         classify_interactive_parts(spec),
         margin_mm=margin_mm,
         add_pilots=add_pilots,
+        merge_close_cutouts=merge_close_cutouts,
     )
 
 
@@ -192,6 +194,95 @@ class TestPilotHoleSource:
 # ---------------------------------------------------------------------------
 # Thin FR4 bridges between openings
 # ---------------------------------------------------------------------------
+
+
+class TestThinBridgeMerge:
+    """Openings too close to route separately are merged into one routable slot.
+
+    The real quickstart panel leaves a 0.460 mm FR4 rib between LED1 and P2 — thinner than the
+    bit that cut both.  Deleting either opening is not an option (both parts must be exposed), so
+    the panel routes them as one slot.
+    """
+
+    @staticmethod
+    def _close_leds() -> tuple[BoardComponent, BoardComponent]:
+        # Two LED openings 2.6 mm apart in centre terms, which leaves a 0.70 mm FR4 rib —
+        # below the 0.8 mm routable minimum, like the real quickstart defect.
+        return _led("D1", x=20.0, y=-20.0), _led("D2", x=22.6, y=-20.0)
+
+    def test_close_openings_are_merged_into_one_slot(self) -> None:
+        first, second = self._close_leds()
+        layout = _layout(first, second)
+        assert len(layout.cutouts) == 1, "the two openings must become one slot"
+        merged = layout.cutouts[0]
+        assert merged.merged_designators == ["D1", "D2"]
+        assert merged.label == "D1+D2"
+
+    def test_a_merged_slot_exposes_both_parts(self) -> None:
+        """The slot must still cover both original openings, not shrink to one of them.
+
+        Asserted on area rather than ``contains``: the dilation/erosion round trip moves the
+        boundary by about a micrometre of polygon discretization, which must not read as "the
+        part is no longer exposed", while a real regression (one opening dropped) is metres of
+        area away from that tolerance.
+        """
+        from fr4_panel_agent.classifier import classify_interactive_parts as _classify
+        from fr4_panel_agent.generator import _opening_polygon as _polygon
+
+        spec = _spec(*self._close_leds())
+        originals = [_polygon(opening) for opening in _classify(spec).cutouts()]
+        layout = _layout(*self._close_leds())
+        merged = layout.cutouts[0].polygon
+        assert merged is not None
+        for original in originals:
+            uncovered = original.difference(merged)
+            assert uncovered.area < 0.01, (
+                f"a merged slot left {uncovered.area:.3f} mm^2 of a part unexposed"
+            )
+
+    def test_a_merged_slot_has_no_thin_bridge_and_no_sharp_inner_corner(self) -> None:
+        first, second = self._close_leds()
+        layout = _layout(first, second)
+        issues = check_panel_dfm(layout.outline, layout.all_cutout_polygons())
+        assert [issue for issue in issues if issue.severity == "error"] == []
+
+    def test_merging_can_be_disabled_and_then_dfm_reports_the_thin_bridge(self) -> None:
+        first, second = self._close_leds()
+        layout = _layout(first, second, merge_close_cutouts=False)
+        assert len(layout.cutouts) == 2
+        issues = check_panel_dfm(layout.outline, layout.all_cutout_polygons())
+        assert any(
+            issue.code == "thin_cutout_bridge" and issue.severity == "error" for issue in issues
+        )
+
+    def test_openings_far_apart_are_never_merged(self) -> None:
+        layout = _layout(_led("D1", x=20.0, y=-20.0), _led("D2", x=40.0, y=-20.0))
+        assert len(layout.cutouts) == 2
+        assert all(not feature.merged_designators for feature in layout.cutouts)
+
+    def test_merging_is_transitive(self) -> None:
+        """A too close to B and B too close to C must end as one slot, not two."""
+        layout = _layout(
+            _led("D1", x=20.0, y=-20.0),
+            _led("D2", x=22.6, y=-20.0),
+            _led("D3", x=25.2, y=-20.0),
+        )
+        assert len(layout.cutouts) == 1
+        assert layout.cutouts[0].merged_designators == ["D1", "D2", "D3"]
+
+    def test_a_merge_is_reported_as_a_warning_naming_the_parts(self) -> None:
+        first, second = self._close_leds()
+        layout = _layout(first, second)
+        merged_warnings = [w for w in layout.warnings if "merged openings" in w]
+        assert len(merged_warnings) == 1
+        assert "D1" in merged_warnings[0] and "D2" in merged_warnings[0]
+
+    def test_merged_slot_is_serialised_with_its_designators(self) -> None:
+        first, second = self._close_leds()
+        layout = _layout(first, second)
+        payload = layout.to_dict()
+        merged = next(cutout for cutout in payload["cutouts"] if cutout.get("merged_designators"))
+        assert merged["merged_designators"] == ["D1", "D2"]
 
 
 # ---------------------------------------------------------------------------
