@@ -189,12 +189,20 @@ def revise(
     instruction: str,
     colour: str | None = None,
     adapter: Any | None = None,
+    project_root: str | Path = "C:/Users/Admin/Documents/LCEDA-Pro/projects",
+    friendly_name: str | None = None,
 ) -> dict[str, Any]:
     """Apply a natural-language revision to a previously built panel and rebuild it."""
     from .revise import revise_from_report
 
     return revise_from_report(
-        report_path, out_dir, instruction=instruction, colour=colour, adapter=adapter
+        report_path,
+        out_dir,
+        instruction=instruction,
+        colour=colour,
+        adapter=adapter,
+        project_root=project_root,
+        friendly_name=friendly_name,
     )
 
 
@@ -261,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.out,
                 instruction=args.instruction,
                 colour=args.color,
+                project_root=args.project_root,
+                friendly_name=args.name,
             )
         except (ExtractionError, GeneratorError, VerificationError, RevisionError) as exc:
             print(f"error: {exc}", file=sys.stderr)

@@ -410,17 +410,31 @@ def apply_revisions(
     the same as a build with the requested options: nothing the instruction did not mention can
     drift.  Operations that need to change the openings (resizing, removing) adjust the
     classification's openings first, then the layout is built once from the adjusted inputs.
+
+    ``set_margin`` is honoured here rather than only by the caller: a plan applied directly (as
+    the tests and any programmatic user do) must behave exactly like one applied through the CLI,
+    otherwise the same instruction would produce two different panels depending on the entry
+    point.
     """
     adjusted = _apply_opening_operations(board, classification, plan)
+    margin = _plan_margin(plan, default=base_margin_mm)
     layout = build_panel_layout(
         board,
         adjusted,
-        margin_mm=base_margin_mm,
+        margin_mm=margin,
         silk_title=base_title,
     )
     _apply_title_operations(layout, plan)
     _apply_move_title_operations(layout, plan)
     return layout
+
+
+def _plan_margin(plan: RevisionPlan, *, default: float) -> float:
+    """The margin the plan asks for, or ``default`` when it does not mention one."""
+    for operation in plan.operations:
+        if operation.op == "set_margin" and operation.margin_mm is not None:
+            return max(operation.margin_mm, 0.0)
+    return default
 
 
 def _apply_opening_operations(
@@ -456,13 +470,17 @@ def _apply_opening_operations(
             continue
         delta = resized.get(opening.designator)
         if delta:
-            opening = _resized_opening(opening, delta)
-            if opening is None:
+            # Keep the original reference: assigning the shrink result straight back would leave
+            # ``opening`` as ``None`` on the guarded path, and the except branch would then both
+            # warn "left unchanged" and skip the append -- silently *removing* the opening.
+            resized_opening = _resized_opening(opening, delta)
+            if resized_opening is None:
                 warnings.append(
                     f"{opening.designator}: opening cannot shrink by {abs(delta):.2f} mm without "
                     f"collapsing; it was left unchanged"
                 )
-                continue
+            else:
+                opening = resized_opening
         openings.append(opening)
     return ClassificationResult(
         openings=openings,
@@ -477,23 +495,27 @@ def _apply_opening_operations(
 def _resized_opening(opening: Any, delta_mm: float) -> Any | None:
     """The same opening grown or shrunk by ``delta_mm``, or ``None`` if it would vanish.
 
-    The delta is applied to the **opening's own size** (``width_mm`` / ``height_mm``), not to the
-    clearance-adjusted outer size: the clearance is a manufacturing allowance that must survive
-    the edit, so "enlarge CN1 by 0.2 mm" has to move the outer opening by exactly 0.2 mm.
+    The delta is applied to the **opening's own size**, not to the clearance-adjusted outer size:
+    the clearance is a manufacturing allowance that must survive the edit, so "enlarge CN1 by
+    0.2 mm" has to move the outer opening by exactly 0.2 mm.
+
+    A round opening carries its size in ``diameter_mm`` and leaves ``width_mm``/``height_mm`` at
+    zero, so the collapse guard has to look at the field that actually describes the shape —
+    checking the rectangular fields alone would declare every circular opening unshrinkable.
     """
     from dataclasses import replace
 
+    if opening.diameter_mm:
+        new_diameter = opening.diameter_mm + delta_mm
+        if new_diameter <= 0.2:
+            return None
+        return replace(opening, diameter_mm=new_diameter)
+
     width = opening.width_mm + delta_mm
     height = opening.height_mm + delta_mm
-    base = opening.diameter_mm if opening.diameter_mm else min(width, height)
-    if width <= 0.2 or height <= 0.2 or base + delta_mm <= 0.2:
+    if width <= 0.2 or height <= 0.2:
         return None
-    return replace(
-        opening,
-        width_mm=width,
-        height_mm=height,
-        diameter_mm=(opening.diameter_mm + delta_mm) if opening.diameter_mm else opening.diameter_mm,
-    )
+    return replace(opening, width_mm=width, height_mm=height)
 
 
 def _apply_title_operations(layout: PanelLayout, plan: RevisionPlan) -> None:
@@ -507,7 +529,13 @@ def _apply_title_operations(layout: PanelLayout, plan: RevisionPlan) -> None:
 
 
 def _apply_move_title_operations(layout: PanelLayout, plan: RevisionPlan) -> None:
-    """Move the title to a named corner/edge, keeping it clear of holes and the panel edge."""
+    """Move the title to a named corner/edge, keeping it clear of holes, the edge and other labels.
+
+    The other silkscreen strings (``SPACER 8.0mm``, part designators) are registered with the
+    placer exactly as :func:`_replace_title` does.  Without that the title could be moved onto a
+    label that is already painted -- moving to ``bottom-right`` historically collided with the
+    spacer note, which lives in that corner.
+    """
     corner = next(
         (operation.corner for operation in plan.operations if operation.op == "move_title"), ""
     )
@@ -519,6 +547,7 @@ def _apply_move_title_operations(layout: PanelLayout, plan: RevisionPlan) -> Non
     if title is None:
         return
     placer = _SilkPlacer(layout.outline, _silk_obstacles(layout.cutouts, layout.pilots))
+    _register_other_silk(placer, layout, exclude=title)
     for candidate in _corner_candidates(layout, title.text, corner):
         box = silk_text_box(candidate, title.text)
         if placer.free(box):
@@ -528,6 +557,21 @@ def _apply_move_title_operations(layout: PanelLayout, plan: RevisionPlan) -> Non
     layout.warnings.append(
         f"title could not be moved to {corner!r} without a collision; left in place"
     )
+
+
+def _register_other_silk(
+    placer: Any, layout: PanelLayout, *, exclude: PanelFeature
+) -> None:
+    """Reserve every already-placed silkscreen string other than ``exclude``."""
+    for other in layout.silkscreen:
+        if other is exclude or not other.text:
+            continue
+        if other.bbox is not None and other.center is not None:
+            # Reserve the recorded cell as-is: it is the box the generator actually checked, which
+            # is more faithful than re-deriving it from the anchor.
+            placer.reserve(other.bbox, label=other.label)
+        elif other.center is not None:
+            placer.take(other.center, other.text, label=other.label)
 
 
 def _corner_candidates(
@@ -621,6 +665,8 @@ def revise_from_report(
     instruction: str,
     colour: str | None = None,
     adapter: Any | None = None,
+    project_root: str | Path = "C:/Users/Admin/Documents/LCEDA-Pro/projects",
+    friendly_name: str | None = None,
 ) -> dict[str, Any]:
     """Re-run a build from a previous ``report.json`` with ``instruction`` applied.
 
@@ -644,8 +690,6 @@ def revise_from_report(
     for operation in plan.operations:
         if operation.op == "set_colour":
             target_colour = operation.colour
-        elif operation.op == "set_margin":
-            previous_margin = operation.margin_mm or 0.0
 
     layout = apply_revisions(
         board,
@@ -662,20 +706,23 @@ def revise_from_report(
     # delivered panel in the user's project root, so a revision of `fr4-panel-555` becomes
     # `fr4-panel-555-rev` and both versions stay openable.  The name is derived from the previous
     # project rather than randomised, so re-running the same revision replaces its own output.
-    previous_project = str(report.get("project", {}).get("project_path") or "")
-    friendly_name = (
-        f"{Path(previous_project).name}-rev" if previous_project else None
-    )
+    # An explicit ``--name`` still wins, because the caller may want a specific folder.
+    if friendly_name:
+        resolved_name = friendly_name
+    else:
+        previous_project = str(report.get("project", {}).get("project_path") or "")
+        resolved_name = f"{Path(previous_project).name}-rev" if previous_project else None
 
     return build_revised(
         board,
-        classification,
+        layout.classification,
         layout,
         Path(out_dir),
         colour=target_colour,
         instruction=instruction,
         plan=plan,
-        friendly_name=friendly_name,
+        project_root=project_root,
+        friendly_name=resolved_name,
     )
 
 

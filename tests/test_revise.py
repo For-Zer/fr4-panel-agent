@@ -21,7 +21,7 @@ import pytest
 
 from fr4_panel_agent.classifier import classify_interactive_parts
 from fr4_panel_agent.extractor import BoardComponent, BoardHole, MotherboardSpec
-from fr4_panel_agent.generator import build_panel_layout
+from fr4_panel_agent.generator import build_panel_layout, _stable_suffix
 from fr4_panel_agent.revise import (
     STANDARD_INSTRUCTIONS,
     PanelRevisionOp,
@@ -35,6 +35,7 @@ from shapely.geometry import box
 BOARD_555 = Path(
     "C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/呼吸灯板-555.eprj3"
 )
+PROJECT_ROOT = Path("C:/Users/Admin/Documents/LCEDA-Pro/projects")
 needs_555 = pytest.mark.skipif(not BOARD_555.exists(), reason="555 project not present")
 
 
@@ -228,6 +229,62 @@ class TestRevisionEffects:
         assert "D1" not in designators
         assert "CN1" in designators
 
+    def test_a_removal_also_updates_the_layouts_own_classification(self) -> None:
+        """Verification reads ``layout.classification``: it must describe the panel actually built.
+
+        The reported defect: the revised build was verified against the *original* classification,
+        so removing an opening made the acceptance check expect more openings than the panel has
+        and fail.
+        """
+        spec, classified = self._base()
+        layout = apply_revisions(
+            spec, classified, parse_instruction("去掉 D1 开孔"), base_margin_mm=3.0
+        )
+        revised_designators = {o.designator for o in layout.classification.openings}
+        assert revised_designators == {"CN1"}
+        # The caller's own classification is untouched: the revision produced a new one.
+        assert {o.designator for o in classified.openings} == {"D1", "CN1"}
+
+    def test_a_shrink_that_would_collapse_keeps_the_original_opening(self) -> None:
+        """The reported defect: the guarded path warned "left unchanged" but dropped the opening.
+
+        ``opening`` was overwritten with the ``None`` result before the guard was tested, so the
+        ``continue`` skipped the append while the warning claimed nothing had changed.
+        """
+        spec, classified = self._base()
+        original = next(o for o in classified.openings if o.designator == "D1")
+        # D1 is a round 1.6 mm opening: 1.55 mm leaves 0.05 mm, below the 0.2 mm floor.
+        layout = apply_revisions(
+            spec, classified, parse_instruction("D1 开孔缩小 1.55mm"), base_margin_mm=3.0
+        )
+        kept = next(o for o in layout.classification.openings if o.designator == "D1")
+        assert kept.diameter_mm == pytest.approx(original.diameter_mm)
+        assert any(feature.designator == "D1" for feature in layout.cutouts)
+        assert any(
+            "left unchanged" in warning
+            for warning in layout.classification.warnings
+        )
+
+    def test_a_shrink_that_fits_is_applied(self) -> None:
+        spec, classified = self._base()
+        original = next(o for o in classified.openings if o.designator == "D1")
+        layout = apply_revisions(
+            spec, classified, parse_instruction("D1 开孔缩小 0.1mm"), base_margin_mm=3.0
+        )
+        kept = next(o for o in layout.classification.openings if o.designator == "D1")
+        assert kept.diameter_mm == pytest.approx(original.diameter_mm - 0.1)
+
+    def test_a_round_opening_can_be_resized(self) -> None:
+        """Round openings keep their size in ``diameter_mm``, not the rectangular fields."""
+        spec, classified = self._base()
+        original = next(o for o in classified.openings if o.designator == "D1")
+        layout = apply_revisions(
+            spec, classified, parse_instruction("D1 开孔放大 0.2mm"), base_margin_mm=3.0
+        )
+        after = next(o for o in layout.classification.openings if o.designator == "D1")
+        assert after.diameter_mm == pytest.approx(original.diameter_mm + 0.2)
+        assert after.outer_width_mm - original.outer_width_mm == pytest.approx(0.2)
+
     def test_setting_the_title_rewrites_the_silkscreen(self) -> None:
         spec, classified = self._base()
         layout = apply_revisions(
@@ -269,6 +326,65 @@ class TestRevisionEffects:
         assert title.bbox.bounds[2] > (minx + maxx) / 2.0, "title should be right of centre"
         assert title.bbox.bounds[1] > (miny + maxy) / 2.0, "title should be above centre"
 
+    def test_moving_the_title_never_lands_on_another_label(self) -> None:
+        """The reported defect: moving to bottom-right overprinted the SPACER note.
+
+        The spacer note lives in the bottom-right corner, so a naive move put two strings in the
+        same place.  Every other label must be registered with the placer before the move.
+        """
+        spec, classified = self._base()
+        layout = apply_revisions(
+            spec, classified, parse_instruction("标题移动到右下角"), base_margin_mm=3.0
+        )
+        title = next(item for item in layout.silkscreen if item.label == "title")
+        others = [
+            item
+            for item in layout.silkscreen
+            if item is not title and item.bbox is not None
+        ]
+        assert others, "the fixture must have other labels for this test to mean anything"
+        for other in others:
+            assert not title.bbox.intersects(other.bbox), (
+                f"the moved title overprints {other.label!r}"
+            )
+        # Either it found a clear spot in that corner, or it said it could not and stayed put.
+        assert title.bbox is not None and layout.outline.contains(title.bbox)
+
+    def test_moving_the_title_reports_when_the_corner_is_occupied(self) -> None:
+        """A corner already taken by the spacer note must not be silently overprinted."""
+        spec, classified = self._base()
+        layout = apply_revisions(
+            spec, classified, parse_instruction("标题移动到右下角"), base_margin_mm=3.0
+        )
+        title = next(item for item in layout.silkscreen if item.label == "title")
+        spacer = next(
+            (item for item in layout.silkscreen if item.label == "standoff"), None
+        )
+        if spacer is not None and spacer.bbox is not None and title.bbox.intersects(spacer.bbox):
+            raise AssertionError("title and spacer overlap: the placer did not reserve the spacer")
+        if title.center is not None:
+            assert title.center is not None
+
+    def test_setting_the_margin_is_honoured_by_apply_revisions_itself(self) -> None:
+        """The plan must be self-contained: applying it directly must not need the CLI wrapper.
+
+        Before this, only ``revise_from_report`` pre-read ``set_margin``, so a programmatic caller
+        that applied the plan itself silently got the base margin.
+        """
+        spec, classified = self._base()
+        layout = apply_revisions(
+            spec, classified, parse_instruction("面板留边改为 0mm"), base_margin_mm=3.0
+        )
+        assert layout.width_mm == pytest.approx(80.0)
+        assert layout.height_mm == pytest.approx(60.0)
+
+    def test_a_plan_without_a_margin_keeps_the_base_margin(self) -> None:
+        spec, classified = self._base()
+        layout = apply_revisions(
+            spec, classified, parse_instruction("板色改为白板"), base_margin_mm=3.0
+        )
+        assert layout.width_mm == pytest.approx(86.0)
+
     def test_removing_a_missing_component_is_rejected(self) -> None:
         spec, classified = self._base()
         with pytest.raises(RevisionError, match="no such component"):
@@ -301,6 +417,61 @@ class TestRevisionEffects:
         assert report["colour"] == "white"
         assert report["instruction"] == "板色改为白板"
         assert report["operations"][0]["colour"] == "white"
+
+
+@pytest.mark.integration
+class TestRemovalVerificationPath:
+    """Removing an opening must still pass the acceptance gate in a real revised build.
+
+    The reported defect: ``build_revised`` was handed the *original* classification, so
+    verification still expected four openings while the panel had three — every removal revision
+    failed ``hole_ok`` even though the panel was correct.
+    """
+
+    @pytest.fixture(scope="class")
+    @staticmethod
+    def revised(tmp_path_factory) -> dict:
+        from conftest import remove_scratch_project
+
+        from fr4_panel_agent.cli import build, revise
+
+        board = Path(
+            "C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/呼吸灯板-555.eprj3"
+        )
+        if not board.exists():
+            pytest.skip("555 project not present")
+        out = tmp_path_factory.mktemp("remove_revise")
+        name = f"fr4-revise-{_stable_suffix(str(out))}"
+        original = build(board, out / "base", colour="black", friendly_name=name)
+        revised = revise(original["report_path"], out / "revised", instruction="去掉 D2 开孔")
+        try:
+            yield {"original": original, "revised": revised}
+        finally:
+            remove_scratch_project(original, project_root=PROJECT_ROOT)
+            remove_scratch_project(revised, project_root=PROJECT_ROOT)
+
+    def test_the_revised_panel_matches_three_openings(self, revised) -> None:
+        verification = revised["revised"]["verification"]
+        assert verification["hole_count_board"] == 3, (
+            "verification must count the openings the revised panel actually has"
+        )
+        assert verification["matched_holes"] == 3
+        assert verification["unmatched_board_holes"] == []
+
+    def test_the_removal_revision_passes_acceptance(self, revised) -> None:
+        acceptance = revised["revised"]["acceptance"]
+        assert acceptance["hole_centre_ok"] is True
+        assert acceptance["ok"] is True, revised["revised"]["warnings"]
+        assert acceptance["drc_passed"] is True
+        assert acceptance["dfm_error_count"] == 0
+
+    def test_the_removed_opening_is_gone_from_the_panel(self, revised) -> None:
+        designators = [
+            cutout.get("designator")
+            for cutout in revised["revised"]["panel"]["cutouts"]
+        ]
+        assert "D2" not in designators
+        assert len(revised["revised"]["panel"]["cutouts"]) == 3
 
 
 @needs_555

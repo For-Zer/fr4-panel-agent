@@ -753,6 +753,18 @@ class _SilkPlacer:
         self._boxes.append((label, box))
         return box
 
+    def reserve(self, box: Polygon, *, label: str) -> None:
+        """Reserve an already-decided cell, without re-deriving it from an anchor.
+
+        Used when a caller is re-placing one label against a layout that already carries the
+        others: those boxes were checked by the generator when they were placed, so reserving the
+        recorded box keeps the new placement consistent with the old ones (re-deriving from the
+        anchor could disagree by the prediction's safety margin).
+        """
+        if box is None or box.is_empty:
+            return
+        self._boxes.append((label, box))
+
 
 def _silk_obstacles(
     cutouts: Sequence[PanelFeature], pilots: Sequence[PanelFeature]

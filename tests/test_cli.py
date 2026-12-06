@@ -79,6 +79,99 @@ class TestArguments:
         )
         assert code == 2
 
+    def test_revise_forwards_project_root_and_name(self, tmp_path: Path, monkeypatch) -> None:
+        """The reported defect: ``--project-root`` / ``--name`` were accepted but silently dropped.
+
+        They are captured at the boundary the CLI calls, so this fails if either is parsed and
+        then not passed on — which is exactly what happened.
+        """
+        import fr4_panel_agent.revise as revise_module
+
+        captured: dict[str, object] = {}
+
+        def fake_revise_from_report(report_path, out_dir, **kwargs):  # noqa: ANN001, ANN202
+            captured["report_path"] = report_path
+            captured["out_dir"] = out_dir
+            captured.update(kwargs)
+            return {
+                "acceptance": {"ok": True, "drc_passed": True, "dfm_error_count": 0, "silk_issue_count": 0},
+                "revision": {"instruction": kwargs.get("instruction", ""), "operations": []},
+                "board": {"friendly_name": "t", "width_mm": 1.0, "height_mm": 1.0, "components": []},
+                "classification": {"standoff_length_mm": 1.0, "tallest_component": None},
+                "panel": {"width_mm": 1.0, "height_mm": 1.0, "cutouts": [], "pilots": []},
+                "project": {"project_path": "", "gerber_path": ""},
+                "verification": {
+                    "matched_holes": 0,
+                    "hole_count_board": 0,
+                    "max_centre_error_mm": 0.0,
+                },
+                "images": {"overlay_png": "", "effect_png": ""},
+                "report_path": "",
+                "warnings": [],
+            }
+
+        monkeypatch.setattr(revise_module, "revise_from_report", fake_revise_from_report)
+
+        code = main(
+            [
+                "revise",
+                "--report",
+                str(tmp_path / "report.json"),
+                "--instruction",
+                "板色改为白板",
+                "--out",
+                str(tmp_path / "out"),
+                "--project-root",
+                str(tmp_path / "projects"),
+                "--name",
+                "my-panel-rev",
+            ]
+        )
+        assert code == 0
+        assert captured["project_root"] == str(tmp_path / "projects")
+        assert captured["friendly_name"] == "my-panel-rev"
+        assert captured["instruction"] == "板色改为白板"
+
+    def test_revise_without_name_lets_the_report_decide(self, tmp_path: Path, monkeypatch) -> None:
+        """Omitting ``--name`` must forward ``None``, not a hard-coded default."""
+        import fr4_panel_agent.revise as revise_module
+
+        captured: dict[str, object] = {}
+
+        def fake_revise_from_report(report_path, out_dir, **kwargs):  # noqa: ANN001, ANN202
+            captured.update(kwargs)
+            return {
+                "acceptance": {"ok": True, "drc_passed": True, "dfm_error_count": 0, "silk_issue_count": 0},
+                "revision": {"instruction": "", "operations": []},
+                "board": {"friendly_name": "t", "width_mm": 1.0, "height_mm": 1.0, "components": []},
+                "classification": {"standoff_length_mm": 1.0, "tallest_component": None},
+                "panel": {"width_mm": 1.0, "height_mm": 1.0, "cutouts": [], "pilots": []},
+                "project": {"project_path": "", "gerber_path": ""},
+                "verification": {
+                    "matched_holes": 0,
+                    "hole_count_board": 0,
+                    "max_centre_error_mm": 0.0,
+                },
+                "images": {"overlay_png": "", "effect_png": ""},
+                "report_path": "",
+                "warnings": [],
+            }
+
+        monkeypatch.setattr(revise_module, "revise_from_report", fake_revise_from_report)
+        code = main(
+            [
+                "revise",
+                "--report",
+                str(tmp_path / "report.json"),
+                "--instruction",
+                "板色改为白板",
+                "--out",
+                str(tmp_path / "out"),
+            ]
+        )
+        assert code == 0
+        assert captured["friendly_name"] is None
+
 
 class TestAcceptanceDecision:
     """The exit code must be the conjunction of every MVP criterion."""
