@@ -90,12 +90,108 @@ def _spec(*components: BoardComponent, width: float = 80.0, height: float = 60.0
 
 
 def _layout(
-    *components: BoardComponent, margin_mm: float = 3.0, add_pilots: bool = True
+    *components: BoardComponent,
+    margin_mm: float = 3.0,
+    add_pilots: bool = True,
+    holes: list[BoardHole] | None = None,
 ) -> PanelLayout:
     spec = _spec(*components)
+    if holes is not None:
+        spec = MotherboardSpec(
+            project=spec.project,
+            friendly_name=spec.friendly_name,
+            outline=spec.outline,
+            components=list(spec.components),
+            holes=list(holes),
+        )
     return build_panel_layout(
-        spec, classify_interactive_parts(spec), margin_mm=margin_mm, add_pilots=add_pilots
+        spec,
+        classify_interactive_parts(spec),
+        margin_mm=margin_mm,
+        add_pilots=add_pilots,
     )
+
+
+# ---------------------------------------------------------------------------
+# Fastener holes: reuse the board's own mounting holes when it has them
+# ---------------------------------------------------------------------------
+
+
+class TestPilotHoleSource:
+    """The panel is bolted through the same standoffs as the board, so its pilots must match.
+
+    Before this, the panel always invented four corner holes; a board whose real mounting holes
+    sat anywhere else could not be assembled with the panel at all.  The two cases that matter
+    are "the board declares holes -> copy them exactly" and "it declares none -> fall back".
+    """
+
+    def test_a_board_with_mounting_holes_has_them_copied_exactly(self) -> None:
+        holes = [
+            BoardHole(x=12.5, y=-9.0, diameter_mm=3.2, plated=False),
+            BoardHole(x=67.5, y=-9.0, diameter_mm=3.2, plated=False),
+            BoardHole(x=12.5, y=-51.0, diameter_mm=3.2, plated=False),
+            BoardHole(x=67.5, y=-51.0, diameter_mm=3.0, plated=False),
+        ]
+        layout = _layout(_led(), holes=holes)
+        assert layout.pilot_source == "motherboard_npth"
+        assert len(layout.pilots) == len(holes)
+        expected = sorted((hole.x, hole.y, hole.diameter_mm) for hole in holes)
+        actual = sorted(
+            (feature.center[0], feature.center[1], feature.diameter_mm)
+            for feature in layout.pilots
+            if feature.center is not None
+        )
+        for (ex, ey, ed), (ax, ay, ad) in zip(expected, actual, strict=True):
+            # The panel must not "improve" a mounting hole: a 0.05 mm nudge is a screw that
+            # will not go in.
+            assert (ax, ay) == pytest.approx((ex, ey), abs=1e-6)
+            assert ad == pytest.approx(ed, abs=1e-6)
+
+    def test_an_unassigned_two_millimetre_hole_counts_as_mounting(self) -> None:
+        layout = _layout(_led(), holes=[BoardHole(x=10.0, y=-10.0, diameter_mm=2.0)])
+        assert layout.pilot_source == "motherboard_npth"
+        assert len(layout.pilots) == 1
+
+    def test_a_designated_mounting_hole_footprint_counts_as_mounting(self) -> None:
+        """Boards that place the hole as a real part give it a designator, not a bare pad."""
+        mounted = BoardHole(
+            x=10.0, y=-10.0, diameter_mm=3.2, designator="H1", footprint="MountingHole_3.2mm"
+        )
+        layout = _layout(_led(), holes=[mounted])
+        assert layout.pilot_source == "motherboard_npth"
+        assert layout.pilots[0].center == pytest.approx((10.0, -10.0))
+
+    def test_a_small_designated_hole_is_a_pin_not_a_fastener(self) -> None:
+        """A 1 mm plated through-hole is a component pin even if its designator says H3."""
+        pin = BoardHole(x=10.0, y=-10.0, diameter_mm=1.0, designator="H3")
+        layout = _layout(_led(), holes=[pin])
+        assert layout.pilot_source == "synthetic_corners"
+
+    def test_a_board_without_mounting_holes_falls_back_to_corner_pilots(self) -> None:
+        layout = _layout(_led())
+        assert layout.pilot_source == "synthetic_corners"
+        assert len(layout.pilots) == 4
+        for feature in layout.pilots:
+            assert feature.center is not None
+            assert layout.outline.contains(feature.polygon)
+
+    def test_a_board_whose_holes_fall_outside_the_panel_falls_back(self) -> None:
+        """A zero margin leaves no room for a hole inset in the board; the panel must not open
+        a pilot that breaches its own edge."""
+        outside = BoardHole(x=0.2, y=-0.2, diameter_mm=3.2, plated=False)
+        layout = _layout(_led(), holes=[outside], margin_mm=0.0)
+        assert layout.pilot_source == "synthetic_corners"
+
+    def test_pilot_source_is_serialised(self) -> None:
+        layout = _layout(_led(), holes=[BoardHole(x=10.0, y=-10.0, diameter_mm=3.2, plated=False)])
+        payload = layout.to_dict()
+        assert payload["pilot_source"] == "motherboard_npth"
+        assert "motherboard_npth" in layout.summary()
+
+
+# ---------------------------------------------------------------------------
+# Thin FR4 bridges between openings
+# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------

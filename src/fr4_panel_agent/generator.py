@@ -274,6 +274,11 @@ class PanelLayout:
     pilots: list[PanelFeature] = field(default_factory=list)
     silkscreen: list[PanelFeature] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    #: Where the panel's fastener holes came from: the board's own drilled mounting holes
+    #: (``"motherboard_npth"``) or the synthetic four-corner M3 pattern
+    #: (``"synthetic_corners"``).  Recorded so a reviewer can tell whether the pilot holes are
+    #: guaranteed to line up with the board's standoffs or are merely a sensible default.
+    pilot_source: str = "synthetic_corners"
 
     @property
     def outline_bounds(self) -> tuple[float, float, float, float]:
@@ -298,8 +303,8 @@ class PanelLayout:
     def summary(self) -> str:
         return (
             f"{self.width_mm:.1f} x {self.height_mm:.1f} mm panel, "
-            f"{len(self.cutouts)} cutout(s), {len(self.pilots)} pilot hole(s), "
-            f"{len(self.silkscreen)} silkscreen item(s)"
+            f"{len(self.cutouts)} cutout(s), {len(self.pilots)} pilot hole(s) "
+            f"({self.pilot_source}), {len(self.silkscreen)} silkscreen item(s)"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -307,6 +312,7 @@ class PanelLayout:
             "outline_bounds": [round(value, 4) for value in self.outline_bounds],
             "width_mm": round(self.width_mm, 3),
             "height_mm": round(self.height_mm, 3),
+            "pilot_source": self.pilot_source,
             "cutouts": [feature.to_dict() for feature in self.cutouts],
             "pilots": [feature.to_dict() for feature in self.pilots],
             "silkscreen": [feature.to_dict() for feature in self.silkscreen],
@@ -404,6 +410,39 @@ def _pilot_positions(outline: Polygon) -> list[tuple[float, float]]:
     ]
 
 
+def _motherboard_pilot_features(board: MotherboardSpec, outline: Polygon) -> list[PanelFeature]:
+    """Panel fastener holes that reuse the motherboard's own mounting holes.
+
+    A panel is bolted to the board through the same standoffs, so a pilot hole that is even a
+    fraction of a millimetre off makes the assembly impossible.  Whenever the board states its
+    own mounting holes, their **centres and diameters are copied verbatim** — the panel then
+    cannot disagree with the part it mounts on.
+
+    Returns an empty list when the board declares no mounting hole, or when every declared hole
+    would fall outside the panel (which means the margin was reduced below the hole inset; the
+    caller then falls back to synthetic corner holes).
+    """
+    mounting = [hole for hole in board.holes if hole.is_mounting_candidate]
+    if not mounting:
+        return []
+    features: list[PanelFeature] = []
+    for index, hole in enumerate(mounting):
+        pattern = _circle((hole.x, hole.y), hole.diameter_mm)
+        if not outline.contains(pattern):
+            return []
+        features.append(
+            PanelFeature(
+                kind="pilot",
+                label=f"PNL{index + 1}",
+                polygon=pattern,
+                center=(hole.x, hole.y),
+                diameter_mm=hole.diameter_mm,
+                designator=hole.designator or "",
+            )
+        )
+    return features
+
+
 def build_panel_layout(
     board: MotherboardSpec,
     classification: ClassificationResult,
@@ -453,17 +492,33 @@ def build_panel_layout(
         )
 
     pilots: list[PanelFeature] = []
+    pilot_source = "synthetic_corners"
     if add_pilots:
-        for index, center in enumerate(_pilot_positions(panel_outline)):
-            pilots.append(
-                PanelFeature(
-                    kind="pilot",
-                    label=f"PNL{index + 1}",
-                    polygon=_circle(center, PILOT_HOLE_MM),
-                    center=center,
-                    diameter_mm=PILOT_HOLE_MM,
+        pilots = _motherboard_pilot_features(board, panel_outline)
+        if pilots:
+            pilot_source = "motherboard_npth"
+        else:
+            if board.mounting_holes():
+                warnings.append(
+                    "the board's mounting holes fall outside the panel with this margin; "
+                    "falling back to synthetic corner pilots"
                 )
-            )
+            for index, center in enumerate(_pilot_positions(panel_outline)):
+                pilots.append(
+                    PanelFeature(
+                        kind="pilot",
+                        label=f"PNL{index + 1}",
+                        polygon=_circle(center, PILOT_HOLE_MM),
+                        center=center,
+                        diameter_mm=PILOT_HOLE_MM,
+                    )
+                )
+    elif board.mounting_holes():
+        # Pilots are explicitly disabled, but the caller may still want to know that the board
+        # has real fastener holes the panel is not reusing.
+        warnings.append(
+            "pilot holes are disabled, so the board's own mounting holes are not reproduced"
+        )
 
     silkscreen, silk_warnings = _resolve_silkscreen(
         board=board,
@@ -483,6 +538,7 @@ def build_panel_layout(
         pilots=pilots,
         silkscreen=silkscreen,
         warnings=warnings,
+        pilot_source=pilot_source,
     )
 
 

@@ -21,6 +21,7 @@ Two facts about the JLCEDA Pro API shape this module, both verified against 4.1.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -50,6 +51,23 @@ LAYER_TOP_SILKSCREEN = 3
 LAYER_BOARD_OUTLINE = 11
 LAYER_MULTI = 12
 
+#: Designators JLCEDA's mounting-hole symbols conventionally use (``H1``..``H9``, ``MH1``...).
+_MOUNTING_DESIGNATOR_RE = re.compile(r"^(?:MH?|MOUNT(?:ING)?_?HOLE)\d+$", re.IGNORECASE)
+
+#: Footprint-name tokens that mark a mounting hole rather than a component.
+_MOUNTING_FOOTPRINT_TOKENS = ("mountinghole", "mounting_hole", "mounting-hole", "mounthole")
+
+
+def _is_mounting_designator(designator: str) -> bool:
+    """Whether a designator names a mounting hole (``H1``, ``MH2``, ``MountingHole3``)."""
+    return bool(_MOUNTING_DESIGNATOR_RE.match(designator.strip()))
+
+
+def _is_mounting_footprint(footprint: str) -> bool:
+    """Whether a footprint name says it is a mounting hole."""
+    lowered = footprint.lower()
+    return any(token in lowered for token in _MOUNTING_FOOTPRINT_TOKENS)
+
 
 class ExtractionError(RuntimeError):
     """Raised when a project cannot be read into a usable :class:`MotherboardSpec`."""
@@ -66,11 +84,32 @@ class BoardHole:
     kind: str = "round"  # "round" | "slot"
     designator: str | None = None
     pin: str | None = None
+    footprint: str = ""
 
     @property
     def is_mounting_candidate(self) -> bool:
-        """A hole large enough to be a mechanical fastener rather than a component pin."""
-        return self.diameter_mm >= 2.0 and self.designator is None
+        """Whether this hole is a mechanical fastener rather than a component pin.
+
+        Two independent signals, because real boards describe mounting holes either way:
+
+        * an **unassigned** hole at least 2 mm across — the pad belonged to no component, and
+          a hole that large is a fastener, not a signal pin;
+        * a hole whose owning component is explicitly a mounting hole — a ``MountingHole*``
+          footprint, or a ``H1``..``H9`` / ``MH1``.. designator.  This catches boards that
+          place the mounting hole as a real part (which is what JLCEDA's standard
+          ``MountingHoles`` symbols do), where the hole *does* have a designator.
+
+        Slots are never fasteners: a routed slot is a feature, not a screw.
+        """
+        if self.kind == "slot":
+            return False
+        if self.diameter_mm < 2.0:
+            return False
+        if self.designator is None:
+            return True
+        return _is_mounting_designator(self.designator) or _is_mounting_footprint(
+            self.footprint
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -84,6 +123,8 @@ class BoardHole:
             payload["designator"] = self.designator
         if self.pin:
             payload["pin"] = self.pin
+        if self.footprint:
+            payload["footprint"] = self.footprint
         return payload
 
 
@@ -527,6 +568,7 @@ def extract_motherboard(
                         kind=owned.kind,
                         designator=designator,
                         pin=owned.pin,
+                        footprint=str(entry.get("footprint") or ""),
                     )
                 )
         components.append(
