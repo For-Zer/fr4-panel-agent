@@ -25,6 +25,7 @@ the outline layer: that is how a fab actually produces them, and it is what
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -33,7 +34,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from eda_core.cli import EdaCliClient
 from eda_core.geometry import (
@@ -42,7 +43,7 @@ from eda_core.geometry import (
     parse_gerber_file,
 )
 from eda_core.geometry.gerber_parser import trace_closed_outlines
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, box
 
 from .classifier import ClassificationResult, OpeningKind, PanelOpening
 from .extractor import (
@@ -56,8 +57,11 @@ __all__ = [
     "GeneratorError",
     "build_panel_layout",
     "extract_archive_geometry",
+    "silk_clearance_issues",
+    "silk_text_extent",
     "PILOT_HOLE_MM",
     "PANEL_MARGIN_MM",
+    "SILK_TEXT_SIZE_MM",
 ]
 
 #: Panel border beyond the board outline, so the board is fully covered and the panel can be
@@ -68,10 +72,159 @@ PANEL_MARGIN_MM = 3.0
 PILOT_HOLE_MM = 3.2
 PILOT_INSET_MM = 5.0
 
+#: Silkscreen text size written to the editor's ``TOP_SILKSCREEN`` (mm).
+#:
+#: The editor's bitmap font draws a string into a cell exactly ``size`` tall, anchored at its
+#: **bottom-left** (``alignMode`` 3), so both the .eprj3 text and the review render use the same
+#: bottom-left anchor.  Every label placed by :func:`_resolve_silkscreen_placement` is checked
+#: against that cell, not against an assumed centre.
+SILK_TEXT_SIZE_MM = 1.6
+
+#: Gap kept between a silkscreen label's cell and any opening, pilot hole or its neighbours.
+SILK_CLEARANCE_MM = 0.6
+
+#: Gap kept between a silkscreen label and the panel edge.  Silk is not routed, but a label
+#: that runs off the routed edge is lost in the finished part, so it is kept well inside.
+SILK_EDGE_CLEARANCE_MM = 0.8
+
+#: Safety margin added to every predicted text box, because the box is a prediction: the real
+#: box is read back from the editor and checked separately, but placement must never be
+#: optimistic about the glyph width.
+SILK_WIDTH_SAFETY_MM = 0.30
+SILK_HEIGHT_SAFETY_MM = 0.10
+
+#: Per-character advance of the editor's bitmap font, as a fraction of the font size.
+#:
+#: Measured on JLCEDA Pro 4.1.126 by writing ten-character runs of each glyph onto
+#: ``TOP_SILKSCREEN`` and reading the editor-computed bounding box back
+#: (``pcb_Primitive.getPrimitivesBBox``).  Used only to *predict* a label's box while the
+#: layout is being solved; the real box is verified from the editor afterwards.
+_FONT_ADVANCE_FACTORS: dict[str, float] = {
+    "0": 0.6493, "1": 0.4096, "2": 0.6493, "3": 0.6493, "4": 0.6763, "5": 0.6493,
+    "6": 0.6223, "7": 0.6493, "8": 0.6493, "9": 0.6223,
+    "a": 0.5969, "b": 0.5969, "c": 0.5969, "d": 0.5969, "e": 0.5969, "f": 0.4905,
+    "g": 0.5969, "h": 0.5699, "i": 0.3302, "j": 0.4366, "k": 0.5699, "l": 0.2778,
+    "m": 0.8620, "n": 0.5699, "o": 0.6223, "p": 0.5969, "q": 0.5969, "r": 0.4905,
+    "s": 0.5699, "t": 0.4905, "u": 0.5699, "v": 0.5969, "w": 0.7033, "x": 0.5699,
+    "y": 0.6223, "z": 0.5699,
+    "A": 0.7033, "B": 0.6493, "C": 0.6763, "D": 0.6493, "E": 0.6223, "F": 0.6223,
+    "G": 0.6763, "H": 0.6493, "I": 0.2778, "J": 0.5429, "K": 0.6493, "L": 0.5969,
+    "M": 0.7033, "N": 0.6493, "O": 0.7033, "P": 0.6493, "Q": 0.7033, "R": 0.6493,
+    "S": 0.6493, "T": 0.6493, "U": 0.6493, "V": 0.7033, "W": 0.8080, "X": 0.6493,
+    "Y": 0.7033, "Z": 0.6493,
+    " ": 0.4671, ".": 0.3302, ",": 0.3302, ":": 0.3302, ";": 0.3302,
+    "-": 0.7428, "_": 0.7428, "/": 0.7428, "(": 0.4635, ")": 0.4635,
+}
+
+#: Advance assumed for a glyph that was not measured (all measured glyphs are wider than this,
+#: so the prediction stays on the safe side).
+_DEFAULT_ADVANCE_FACTOR = 0.95
+
 #: JLC's routable minimums.  A cutout narrower than the slot minimum, or with a sharper
 #: inner corner than the fillet minimum, cannot be produced and is widened/filleted here.
 MIN_SLOT_WIDTH_MM = 0.8
 MIN_CORNER_RADIUS_MM = 0.4
+
+
+def silk_text_extent(text: str, *, size_mm: float = SILK_TEXT_SIZE_MM) -> tuple[float, float]:
+    """Predicted ``(width, height)`` in mm of ``text`` as the editor draws it.
+
+    The editor's silkscreen font is a fixed-cell bitmap font: every glyph advances by its own
+    measured fraction of the font size and the whole string occupies a cell exactly ``size_mm``
+    tall.  Both the generator (to place labels) and the preview (to draw the same label) use
+    this one function, so the two can never disagree about how wide a label is.
+
+    CJK glyphs are full-width (one em each), which is why the title strings — not the short
+    designators — drove the original collision.
+    """
+    size = max(float(size_mm), 0.1)
+    advance = 0.0
+    for character in text:
+        if ord(character) > 0x2E80:  # CJK and full-width forms are one em wide
+            advance += size
+        else:
+            advance += _FONT_ADVANCE_FACTORS.get(character, _DEFAULT_ADVANCE_FACTOR) * size
+    return advance, size
+
+
+def silk_text_box(
+    anchor: tuple[float, float],
+    text: str,
+    *,
+    size_mm: float = SILK_TEXT_SIZE_MM,
+    safety_mm: bool = True,
+) -> Polygon:
+    """The box a bottom-left-anchored silkscreen string will occupy, in board mm.
+
+    ``anchor`` is the editor's ``LEFT_BOTTOM`` anchor, so the box grows right and up from it.
+    With ``safety_mm`` (the default) the box is grown by a small margin: the predicted extent
+    is a model of the editor's bitmap font, and every collision test here must be
+    pessimistic rather than optimistic about it.
+    """
+    width, height = silk_text_extent(text, size_mm=size_mm)
+    pad_x = SILK_WIDTH_SAFETY_MM if safety_mm else 0.0
+    pad_y = SILK_HEIGHT_SAFETY_MM if safety_mm else 0.0
+    minx, miny = anchor
+    return box(minx - pad_x, miny - pad_y, minx + width + pad_x, miny + height + pad_y)
+
+
+def silk_clearance_issues(layout: "PanelLayout") -> list[dict[str, Any]]:
+    """Every silkscreen label that leaves the panel or touches an opening, pilot or sibling.
+
+    This is the mechanical invariant the panel ships under, so it is exported for the tests
+    and also recorded on the layout's warnings: a label that runs into an opening is a
+    rejected part, not a cosmetic detail.
+    """
+    outline = layout.outline
+    obstacles: list[tuple[str, Any]] = [
+        *[(feature.label, feature.polygon) for feature in layout.cutouts if feature.polygon is not None],
+        *[(feature.label, feature.polygon) for feature in layout.pilots if feature.polygon is not None],
+    ]
+
+    issues: list[dict[str, Any]] = []
+    placed: list[tuple[str, Polygon]] = []
+    for item in layout.silkscreen:
+        if item.bbox is None or item.text == "":
+            continue
+        text_box = item.bbox
+        if not outline.contains(text_box):
+            issues.append(
+                {
+                    "label": item.label,
+                    "text": item.text,
+                    "code": "leaves_panel",
+                    "bounds": [round(value, 4) for value in text_box.bounds],
+                }
+            )
+        for obstacle_label, obstacle in obstacles:
+            if text_box.intersects(obstacle):
+                issues.append(
+                    {
+                        "label": item.label,
+                        "text": item.text,
+                        "code": "hits_opening",
+                        "obstacle": obstacle_label,
+                        "bounds": [round(value, 4) for value in text_box.bounds],
+                    }
+                )
+        for sibling_label, sibling_box in placed:
+            if text_box.intersects(sibling_box):
+                issues.append(
+                    {
+                        "label": item.label,
+                        "text": item.text,
+                        "code": "hits_label",
+                        "obstacle": sibling_label,
+                        "bounds": [round(value, 4) for value in text_box.bounds],
+                    }
+                )
+        placed.append((item.label, text_box))
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# Layout
+# ---------------------------------------------------------------------------
 
 
 class GeneratorError(RuntimeError):
@@ -89,6 +242,9 @@ class PanelFeature:
     diameter_mm: float = 0.0
     text: str = ""
     designator: str = ""
+    #: For silkscreen: the box the string is expected to occupy, anchored at ``center``
+    #: (which is the string's **bottom-left** corner, the editor's ``LEFT_BOTTOM`` anchor).
+    bbox: Polygon | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"kind": self.kind, "label": self.label}
@@ -102,6 +258,8 @@ class PanelFeature:
             payload["text"] = self.text
         if self.designator:
             payload["designator"] = self.designator
+        if self.bbox is not None and not self.bbox.is_empty:
+            payload["text_box"] = [round(value, 4) for value in self.bbox.bounds]
         return payload
 
 
@@ -307,31 +465,15 @@ def build_panel_layout(
                 )
             )
 
-    silkscreen: list[PanelFeature] = []
-    title = silk_title or f"{board.friendly_name} PANEL"
-    silk_x, silk_y = minx + 1.0, miny + 1.5
-    silkscreen.append(
-        PanelFeature(kind="silk", label="title", text=title, center=(silk_x, silk_y))
+    silkscreen, silk_warnings = _resolve_silkscreen(
+        board=board,
+        classification=classification,
+        panel_outline=panel_outline,
+        cutouts=cutouts,
+        pilots=pilots,
+        silk_title=silk_title,
     )
-    for opening in classification.cutouts():
-        # Label each opening just below its cutout so assembly can match part to hole.
-        silkscreen.append(
-            PanelFeature(
-                kind="silk",
-                label=f"label:{opening.designator}",
-                text=f"{opening.designator}",
-                center=(opening.x, opening.y - opening.outer_height_mm / 2.0 - 1.2),
-                designator=opening.designator,
-            )
-        )
-    silkscreen.append(
-        PanelFeature(
-            kind="silk",
-            label="standoff",
-            text=f"SPACER {classification.standoff_length_mm:.1f}mm",
-            center=(maxx - 1.0 - 16.0, miny + 1.5),
-        )
-    )
+    warnings.extend(silk_warnings)
 
     return PanelLayout(
         board=board,
@@ -342,6 +484,226 @@ def build_panel_layout(
         silkscreen=silkscreen,
         warnings=warnings,
     )
+
+
+class _SilkPlacer:
+    """Greedy placement of silkscreen strings into the gaps between openings.
+
+    A candidate is accepted only when its reserved text cell is strictly inside the panel
+    (inset by :data:`SILK_EDGE_CLEARANCE_MM`), clears every opening and pilot hole by
+    :data:`SILK_CLEARANCE_MM`, and does not run into a label already placed.  A label is
+    allowed to sit close to **its own** opening: it names that opening, and the candidate
+    positions already keep the mandated clearance from it.
+    """
+
+    def __init__(
+        self,
+        panel_outline: Polygon,
+        obstacles: list[tuple[str, Polygon]],
+        *,
+        clearance_mm: float = SILK_CLEARANCE_MM,
+        edge_mm: float = SILK_EDGE_CLEARANCE_MM,
+    ) -> None:
+        self._allowed = panel_outline.buffer(-edge_mm)
+        self._obstacles = obstacles
+        self._clearance = clearance_mm
+        self._boxes: list[tuple[str, Polygon]] = []
+
+    def free(self, box: Polygon, *, ignore_prefix: str = "") -> bool:
+        if not self._allowed.contains(box):
+            return False
+        grown = box.buffer(self._clearance, quad_segs=8)
+        for label, obstacle in self._obstacles:
+            if ignore_prefix and label.startswith(ignore_prefix):
+                continue
+            if grown.intersects(obstacle):
+                return False
+        for _label, placed in self._boxes:
+            if box.buffer(self._clearance / 2.0, quad_segs=8).intersects(placed):
+                return False
+        return True
+
+    def take(self, anchor: tuple[float, float], text: str, *, label: str) -> Polygon:
+        box = silk_text_box(anchor, text)
+        self._boxes.append((label, box))
+        return box
+
+
+def _silk_obstacles(
+    cutouts: Sequence[PanelFeature], pilots: Sequence[PanelFeature]
+) -> list[tuple[str, Polygon]]:
+    """Opening and pilot polygons, labelled, as collision obstacles for silkscreen."""
+    obstacles: list[tuple[str, Polygon]] = []
+    for feature in [*cutouts, *pilots]:
+        if feature.polygon is not None and not feature.polygon.is_empty:
+            obstacles.append((feature.label, feature.polygon))
+    return obstacles
+
+
+def _opening_label_candidates(
+    polygon: Polygon,
+    center: tuple[float, float],
+    text: str,
+    *,
+    clearance_mm: float = SILK_CLEARANCE_MM,
+) -> list[tuple[str, tuple[float, float]]]:
+    """The four candidate anchors for an opening label: below, above, right, then left.
+
+    The order is the useful one for a panel: a label under its opening reads like a caption,
+    and only when that spot is taken does it climb over the opening or sit beside it.  Every
+    anchor keeps ``clearance_mm`` between the text cell and the opening it names.
+    """
+    width, height = silk_text_extent(text)
+    ox0, oy0, ox1, oy1 = polygon.bounds
+    cx, cy = center
+    return [
+        ("below", (cx - width / 2.0, oy0 - clearance_mm - height - SILK_HEIGHT_SAFETY_MM)),
+        ("above", (cx - width / 2.0, oy1 + clearance_mm + SILK_HEIGHT_SAFETY_MM)),
+        (
+            "right",
+            (ox1 + clearance_mm + SILK_WIDTH_SAFETY_MM, cy - height / 2.0),
+        ),
+        (
+            "left",
+            (ox0 - clearance_mm - SILK_WIDTH_SAFETY_MM - width, cy - height / 2.0),
+        ),
+    ]
+
+
+def _title_candidates(panel_outline: Polygon, text: str) -> list[tuple[str, tuple[float, float]]]:
+    """Bottom-centre first, then the other edges, all clear of the corner pilot holes.
+
+    The title used to be anchored at the panel's bottom-left corner, where it either overran
+    the routed edge or sat on the bottom-left fastener hole.  A centred bottom headline keeps
+    the same reading position while staying clear of both corner holes.
+    """
+    width, height = silk_text_extent(text)
+    minx, miny, maxx, maxy = panel_outline.bounds
+    cx = (minx + maxx) / 2.0
+    bottom = miny + SILK_EDGE_CLEARANCE_MM + SILK_HEIGHT_SAFETY_MM
+    top = maxy - SILK_EDGE_CLEARANCE_MM - SILK_HEIGHT_SAFETY_MM - height
+    return [
+        ("bottom-centre", (cx - width / 2.0, bottom)),
+        ("top-centre", (cx - width / 2.0, top)),
+        ("bottom-centre-raised", (cx - width / 2.0, bottom + height + 2 * SILK_CLEARANCE_MM)),
+        ("centre", (cx - width / 2.0, (miny + maxy) / 2.0 - height / 2.0)),
+    ]
+
+
+def _standoff_candidates(
+    panel_outline: Polygon, text: str, *, pilot_inset_mm: float, pilot_diameter_mm: float
+) -> list[tuple[str, tuple[float, float]]]:
+    """The spacer note hugs an inner corner, inset past the fastener hole and the edge."""
+    width, height = silk_text_extent(text)
+    minx, miny, maxx, maxy = panel_outline.bounds
+    # Start of the text on each side, kept clear of the corner hole by its radius + clearance.
+    hole_clearance = pilot_diameter_mm / 2.0 + SILK_CLEARANCE_MM
+    left_x = minx + pilot_inset_mm + hole_clearance + SILK_WIDTH_SAFETY_MM
+    right_x = maxx - pilot_inset_mm - hole_clearance - SILK_WIDTH_SAFETY_MM - width
+    bottom_y = miny + SILK_EDGE_CLEARANCE_MM + SILK_HEIGHT_SAFETY_MM
+    top_y = maxy - SILK_EDGE_CLEARANCE_MM - SILK_HEIGHT_SAFETY_MM - height
+    return [
+        ("bottom-right", (right_x, bottom_y)),
+        ("bottom-left", (left_x, bottom_y)),
+        ("top-right", (right_x, top_y)),
+        ("top-left", (left_x, top_y)),
+    ]
+
+
+def _resolve_silkscreen(
+    *,
+    board: MotherboardSpec,
+    classification: ClassificationResult,
+    panel_outline: Polygon,
+    cutouts: Sequence[PanelFeature],
+    pilots: Sequence[PanelFeature],
+    silk_title: str | None,
+) -> tuple[list[PanelFeature], list[str]]:
+    """Lay every silkscreen string out so nothing crosses an opening, a hole or the edge.
+
+    The panel headline and the spacer note are placed first, so a part label further in can
+    never push them off their nominal spot; each part label then tries below, above, right and
+    left of its opening in turn.  Anything that cannot be placed without a collision is
+    reported as a warning rather than silently drawn on top of an opening.
+    """
+    warnings: list[str] = []
+    obstacles = _silk_obstacles(cutouts, pilots)
+    placer = _SilkPlacer(panel_outline, obstacles)
+    silkscreen: list[PanelFeature] = []
+
+    title = silk_title or f"{board.friendly_name} PANEL"
+    placed = _place_with_candidates(
+        placer, _title_candidates(panel_outline, title), text=title, label="title"
+    )
+    silkscreen.append(
+        PanelFeature(kind="silk", label="title", text=title, center=placed[0], bbox=placed[1])
+    )
+    if placed[2]:
+        warnings.append(f"silkscreen title {title!r}: {placed[2]}")
+
+    standoff = f"SPACER {classification.standoff_length_mm:.1f}mm"
+    placed = _place_with_candidates(
+        placer,
+        _standoff_candidates(
+            panel_outline, standoff, pilot_inset_mm=PILOT_INSET_MM, pilot_diameter_mm=PILOT_HOLE_MM
+        ),
+        text=standoff,
+        label="standoff",
+    )
+    silkscreen.append(
+        PanelFeature(kind="silk", label="standoff", text=standoff, center=placed[0], bbox=placed[1])
+    )
+    if placed[2]:
+        warnings.append(f"silkscreen spacer note {standoff!r}: {placed[2]}")
+
+    for opening in classification.cutouts():
+        feature = next(
+            (item for item in cutouts if item.designator == opening.designator), None
+        )
+        if feature is None or feature.polygon is None:
+            continue
+        text = opening.designator
+        label = f"label:{opening.designator}"
+        placed = _place_with_candidates(
+            placer,
+            _opening_label_candidates(feature.polygon, (opening.x, opening.y), text),
+            text=text,
+            label=label,
+            ignore_prefix=f"{opening.designator}:",
+        )
+        silkscreen.append(
+            PanelFeature(
+                kind="silk",
+                label=label,
+                text=text,
+                center=placed[0],
+                designator=opening.designator,
+                bbox=placed[1],
+            )
+        )
+        if placed[2]:
+            warnings.append(f"silkscreen label {text!r}: {placed[2]}")
+    return silkscreen, warnings
+
+
+def _place_with_candidates(
+    placer: _SilkPlacer,
+    candidates: Sequence[tuple[str, tuple[float, float]]],
+    *,
+    text: str,
+    label: str,
+    ignore_prefix: str = "",
+) -> tuple[tuple[float, float], Polygon, str | None]:
+    """First collision-free candidate, else the nominal spot plus a warning describing why."""
+    for name, anchor in candidates:
+        box = silk_text_box(anchor, text)
+        if placer.free(box, ignore_prefix=ignore_prefix):
+            placer.take(anchor, text, label=label)
+            del name
+            return anchor, box, None
+    nominal = candidates[0][1]
+    box = placer.take(nominal, text, label=label)
+    return nominal, box, f"no collision-free spot found; drawn at its nominal position ({candidates[0][0]})"
 
 
 # ---------------------------------------------------------------------------
@@ -502,13 +864,33 @@ for (const hole of arg.pilots) {
 }
 
 // 4) silkscreen text on the top silkscreen layer
+//
+//    ``x``/``y`` are the string's **bottom-left** anchor and ``alignMode`` 3 is LEFT_BOTTOM, so
+//    the primitive lands exactly where the layout reserved its text cell.  The editor's own
+//    bounding box is read back for every string: the placement model predicts the cell, this
+//    returns what the editor actually computed, and the caller checks that against the panel.
 out.drawn.silk = [];
+out.silkBoxes = [];
 for (const item of arg.silk) {
   const text = await eda.pcb_PrimitiveString.create(
     3, mm(item.x), mm(item.y), item.text, 'default',
     mm(item.sizeMm), mm(item.sizeMm * 0.15), 3, 0, false, 0, false, false
   );
-  if (text) out.drawn.silk.push(text.getState_PrimitiveId());
+  if (!text) continue;
+  const id = text.getState_PrimitiveId();
+  out.drawn.silk.push(id);
+  try {
+    const box = await eda.pcb_Primitive.getPrimitivesBBox([id]);
+    if (box) {
+      out.silkBoxes.push({
+        label: item.label || item.text,
+        text: item.text,
+        anchor: [item.x, item.y],
+        minX: box.minX * 0.0254, minY: box.minY * 0.0254,
+        maxX: box.maxX * 0.0254, maxY: box.maxY * 0.0254,
+      });
+    }
+  } catch (e) { out.warnings.push('silk bbox ' + item.text + ': ' + String(e)); }
 }
 
 // 5) DRC and persist
@@ -546,6 +928,8 @@ class PanelProject:
     drc_passed: bool = False
     drc_detail: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    #: The editor's own bounding box for every silkscreen string it accepted, in board mm.
+    silk_boxes: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def eprj3_path(self) -> Path | None:
@@ -560,6 +944,7 @@ class PanelProject:
             "gerber_path": str(self.gerber_path).replace("\\", "/") if self.gerber_path else None,
             "drc_passed": self.drc_passed,
             "drc_detail": dict(self.drc_detail),
+            "silk_boxes": [dict(box) for box in self.silk_boxes],
             "warnings": list(self.warnings),
         }
 
@@ -573,11 +958,24 @@ def _ring_coordinates(polygon: Polygon) -> list[list[float]]:
 
 
 def _safe_project_name(board: MotherboardSpec, suffix: str) -> str:
-    """A project name the editor accepts (letters, digits and dashes only)."""
+    """A project name the editor accepts (letters and digits only)."""
     base = re.sub(r"[^a-zA-Z0-9]+", "-", board.friendly_name).strip("-")
     if not base:
         base = "panel"
     return f"{base}-{suffix}"[:60]
+
+
+def _stable_suffix(text: str) -> str:
+    """A short, **deterministic** suffix derived from ``text``.
+
+    This used to be ``hash(name) % 100000``, which Python randomises per process: every rebuild
+    created a *new* panel project folder in the user's project root instead of replacing the
+    previous one, slowly filling it with near-duplicate deliveries.  A content hash, on the
+    other hand, means the same board always rebuilds into the same project — which is what makes
+    regeneration idempotent.
+    """
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return str(int(digest[:8], 16) % 100000)
 
 
 def generate_panel_project(
@@ -598,7 +996,7 @@ def generate_panel_project(
     client = cli or EdaCliClient.detect()
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    suffix = str(abs(hash(layout.board.friendly_name)) % 100000)
+    suffix = _stable_suffix(layout.board.friendly_name)
     name = friendly_name or _safe_project_name(layout.board, suffix)
 
     warnings: list[str] = []
@@ -631,7 +1029,13 @@ def generate_panel_project(
         if feature.center is not None
     ]
     silk = [
-        {"x": feature.center[0], "y": feature.center[1], "text": feature.text, "sizeMm": 1.6}
+        {
+            "x": feature.center[0],
+            "y": feature.center[1],
+            "text": feature.text,
+            "sizeMm": SILK_TEXT_SIZE_MM,
+            "label": feature.label,
+        }
         for feature in layout.silkscreen
         if feature.center is not None and feature.text
     ]
@@ -679,6 +1083,9 @@ def generate_panel_project(
     if not result.get("gerberSaved"):
         warnings.append("saveFileToFileSystem reported failure while writing the Gerber archive")
 
+    silk_boxes = [box for box in (result.get("silkBoxes") or []) if isinstance(box, dict)]
+    warnings.extend(_silk_box_issues(layout, silk_boxes))
+
     return PanelProject(
         project_path=project_path,
         pcb_uuid=str(result.get("pcbUuid") or ""),
@@ -686,7 +1093,51 @@ def generate_panel_project(
         drc_passed=drc_passed,
         drc_detail={"drc": result.get("drc"), "saved": result.get("saved"), "gerberSize": result.get("gerberSize")},
         warnings=warnings,
+        silk_boxes=silk_boxes,
     )
+
+
+def _silk_box_issues(
+    layout: PanelLayout, silk_boxes: Sequence[dict[str, Any]]
+) -> list[str]:
+    """Compare the editor's **real** text boxes with the openings and the panel edge.
+
+    The generator places every label against a predicted cell; this is the independent check
+    that the prediction was not optimistic.  Anything the editor drew outside the panel or over
+    an opening, pilot hole or sibling label is reported as a warning instead of shipping
+    silently — the export-time check in :mod:`~fr4_panel_agent.preview` re-proves it from the
+    Gerber archive as well.
+    """
+    if not silk_boxes:
+        return []
+    outline = layout.outline
+    obstacles: list[tuple[str, Polygon]] = [
+        *[(feature.label, feature.polygon) for feature in layout.cutouts if feature.polygon is not None],
+        *[(feature.label, feature.polygon) for feature in layout.pilots if feature.polygon is not None],
+    ]
+    issues: list[str] = []
+    boxes: list[tuple[str, Polygon]] = []
+    for entry in silk_boxes:
+        label = str(entry.get("label") or entry.get("text") or "silk")
+        text_box = box(
+            float(entry["minX"]), float(entry["minY"]), float(entry["maxX"]), float(entry["maxY"])
+        )
+        if not outline.contains(text_box):
+            issues.append(
+                f"silkscreen {label!r} leaves the panel edge at "
+                f"{[round(value, 3) for value in text_box.bounds]}"
+            )
+        for obstacle_label, obstacle in obstacles:
+            if text_box.intersects(obstacle):
+                issues.append(
+                    f"silkscreen {label!r} overlaps {obstacle_label!r} at "
+                    f"{[round(value, 3) for value in text_box.bounds]}"
+                )
+        for sibling_label, sibling_box in boxes:
+            if text_box.intersects(sibling_box):
+                issues.append(f"silkscreen {label!r} overlaps {sibling_label!r}")
+        boxes.append((label, text_box))
+    return issues
 
 
 def layout_polygons(layout: PanelLayout) -> dict[str, Any]:

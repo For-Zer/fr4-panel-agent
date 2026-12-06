@@ -19,15 +19,23 @@ from shapely.geometry import box
 
 from fr4_panel_agent.classifier import classify_interactive_parts
 from fr4_panel_agent.extractor import BoardComponent, BoardHole, MotherboardSpec
-from fr4_panel_agent.generator import build_panel_layout
+from fr4_panel_agent.generator import _stable_suffix, build_panel_layout
 from fr4_panel_agent.preview import (
     MAX_HOLE_CENTRE_ERROR_MM,
+    PANEL_CANVASES,
     PANEL_COLOURS,
+    _exported_silk_issues,
     _match_openings_to_components,
     extract_archive_geometry,
     render_panel_effect_png,
     verify_panel_against_board,
 )
+
+
+def _luma(hex_colour: str) -> float:
+    value = hex_colour.lstrip("#")
+    red, green, blue = (int(value[index : index + 2], 16) for index in (0, 2, 4))
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
 
 
 def _led(designator: str = "D1", *, x: float = 20.0, y: float = -20.0) -> BoardComponent:
@@ -144,7 +152,7 @@ class TestVerificationOnAGeneratedPanel:
         spec = _spec(_led(x=20.0, y=-20.0), _connector(x=50.0, y=-30.0))
         classified = classify_interactive_parts(spec)
         layout = build_panel_layout(spec, classified)
-        name = f"fr4-verify-{abs(hash(str(out))) % 1000000}"
+        name = f"fr4-verify-{_stable_suffix(str(out))}"
         project = generate_panel_project(layout, out, friendly_name=name)
         return {
             "spec": spec,
@@ -177,6 +185,40 @@ class TestVerificationOnAGeneratedPanel:
         assert verification.ok
         assert "OK" in verification.summary()
 
+    def test_overlay_title_states_the_opening_centre_error_not_a_hole_match_error(
+        self, run
+    ) -> None:
+        """The reported defect: the title showed eda_core's drilling error (1.25 / 2.50 mm).
+
+        The headline must state *this tool's* measured opening-centre error and the DRC/DFM
+        verdict, so a reader cannot mistake an unrelated hole-matching number for a defect.
+        """
+        verification = verify_panel_against_board(
+            run["spec"],
+            run["layout"],
+            run["classification"],
+            run["project"].gerber_path,
+            drc_passed=True,
+        )
+        title = verification.title_line(run["spec"].friendly_name)
+        assert "主板/面板叠图核验" in title
+        assert "max opening-centre error" in title
+        assert f"{verification.max_centre_error_mm:.4f}" in title
+        assert "drc pass" in title.lower()
+        assert "dfm pass" in title.lower()
+        assert "hole-centre" not in title.lower().replace("opening-centre", "")
+        # No drilling-error figure from the shared geometry library may leak into the headline.
+        assert "1.2507" not in title and "2.4996" not in title
+
+    def test_exported_silkscreen_is_checked_against_the_archive(self, run) -> None:
+        """Silkscreen clearance is proven from the exported Gerber, not from the layout."""
+        verification = verify_panel_against_board(
+            run["spec"], run["layout"], run["classification"], run["project"].gerber_path
+        )
+        assert verification.silk_issues == []
+        assert verification.silk_ok
+        assert "Silk PASS" in verification.quality_line()
+
     def test_overlay_png_written(self, run) -> None:
         verification = verify_panel_against_board(
             run["spec"], run["layout"], run["classification"], run["project"].gerber_path
@@ -208,6 +250,52 @@ class TestVerificationOnAGeneratedPanel:
 
 
 # ---------------------------------------------------------------------------
+# Silkscreen clearance read back out of the export
+# ---------------------------------------------------------------------------
+
+
+class TestExportedSilkClearance:
+    """The artifact-level silk check, tested straight against synthetic geometry."""
+
+    def test_a_stroke_over_an_opening_is_reported(self) -> None:
+        from shapely.geometry import LineString, Point
+
+        from eda_core.geometry import HoleFeature
+
+
+        panel = box(0.0, 0.0, 40.0, 30.0)
+        opening = Point(20.0, 15.0).buffer(2.0, quad_segs=16)
+        pilot = HoleFeature(x=5.0, y=5.0, diameter_mm=3.2)
+        crossing = [
+            LineString([(10.0, 15.0), (30.0, 15.0)]),
+            LineString([(5.0, 2.0), (5.0, 8.0)]),
+        ]
+        issues = _exported_silk_issues(panel, [opening], [pilot], crossing)
+        assert [issue["code"] for issue in issues] == ["hits_opening", "hits_opening"]
+
+    def test_silk_that_stays_in_the_gaps_is_clean(self) -> None:
+        from shapely.geometry import LineString, Point
+
+        from eda_core.geometry import HoleFeature
+
+
+        panel = box(0.0, 0.0, 40.0, 30.0)
+        opening = Point(20.0, 15.0).buffer(2.0, quad_segs=16)
+        pilot = HoleFeature(x=5.0, y=5.0, diameter_mm=3.2)
+        clear = [LineString([(10.0, 26.0), (30.0, 26.0)])]
+        assert _exported_silk_issues(panel, [opening], [pilot], clear) == []
+
+    def test_silk_leaving_the_panel_is_reported(self) -> None:
+        from shapely.geometry import LineString
+
+
+        panel = box(0.0, 0.0, 40.0, 30.0)
+        outside = [LineString([(30.0, 28.0), (45.0, 28.0)])]
+        issues = _exported_silk_issues(panel, [], [], outside)
+        assert [issue["code"] for issue in issues] == ["leaves_panel"]
+
+
+# ---------------------------------------------------------------------------
 # Effect render
 # ---------------------------------------------------------------------------
 
@@ -215,6 +303,18 @@ class TestVerificationOnAGeneratedPanel:
 class TestEffectColours:
     def test_both_colourways_are_defined(self) -> None:
         assert set(PANEL_COLOURS) == {"black", "white"}
+        assert set(PANEL_CANVASES) == {"black", "white"}
+
+    def test_canvas_contrasts_with_the_board_in_both_colourways(self) -> None:
+        """The reported defect: a near-black canvas made the black panel's edge invisible.
+
+        Each canvas must sit on the other side of mid-grey from the board body, so the panel
+        edge reads without relying on the rim highlight.
+        """
+        for colour, (board_hex, _silk, _opening) in PANEL_COLOURS.items():
+            board_luma = _luma(board_hex)
+            canvas_luma = _luma(PANEL_CANVASES[colour])
+            assert abs(board_luma - canvas_luma) >= 60, f"{colour}: {board_luma} vs {canvas_luma}"
 
     def test_black_is_dark_with_light_silk_and_white_is_the_inverse(self) -> None:
         black_board, black_silk, _ = PANEL_COLOURS["black"]

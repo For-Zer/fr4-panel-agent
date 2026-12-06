@@ -68,7 +68,11 @@ def build(
     )
 
     verification = verify_panel_against_board(
-        board, layout, classification, project.gerber_path
+        board,
+        layout,
+        classification,
+        project.gerber_path,
+        drc_passed=project.drc_passed,
     )
     effect_png = render_panel_effect_png(
         layout, classification, out_path / f"panel_effect_{colour}.png", colour=colour
@@ -78,11 +82,13 @@ def build(
         "drc_passed": project.drc_passed,
         "dfm_ok": verification.dfm_ok,
         "hole_centre_ok": verification.hole_ok,
+        "silk_ok": verification.silk_ok,
         "max_hole_centre_error_mm": round(verification.max_centre_error_mm, 6),
         "max_hole_centre_error_allowed_mm": MAX_HOLE_CENTRE_ERROR_MM,
         "dfm_error_count": len(
             [issue for issue in verification.dfm_issues if issue.get("severity") == "error"]
         ),
+        "silk_issue_count": len(verification.silk_issues),
         "ok": bool(project.drc_passed and verification.ok),
     }
 
@@ -168,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
           f"on their part, max deviation {verification['max_centre_error_mm']:.4f} mm "
           f"(limit {MAX_HOLE_CENTRE_ERROR_MM})")
     print(f"DFM               : {acceptance['dfm_error_count']} error(s)")
+    print(f"silkscreen        : {acceptance['silk_issue_count']} clearance issue(s)")
     print(f"overlay image     : {report['images']['overlay_png']}")
     print(f"effect image      : {report['images']['effect_png']}")
     print(f"report            : {report['report_path']}")

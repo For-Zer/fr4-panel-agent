@@ -28,13 +28,17 @@
 
 ## 实测结果（真实主板）
 
-| 主板 | 器件 | 面板 | 开口 | 开口偏心（限 0.05 mm） | DRC | DFM |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `呼吸灯板-555.eprj3`（100 × 64 mm） | 26 | 106 × 70 mm | 4（2 LED 导光孔 + 2 接插件圆角槽）+ 4 定位孔 | **最大 0.0002 mm**，4/4 落在器件上 | **PASS** | **0 error** |
-| `示例工程_快速入门.eprj2`（80 × 60 mm） | 33 | 86 × 66 mm | 12（1 LED + 3 旋钮 + 8 接插件）+ 4 定位孔 | **最大 0.0006 mm**，12/12 落在器件上 | **PASS** | **0 error** |
+| 主板 | 器件 | 面板 | 开口 | 开口偏心（限 0.05 mm） | DRC | DFM | 丝印 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `呼吸灯板-555.eprj3`（100 × 64 mm） | 26 | 106 × 70 mm | 4（2 LED 导光孔 + 2 接插件圆角槽）+ 4 定位孔 | **最大 0.0002 mm**，4/4 落在器件上 | **PASS** | **0 error** | **0 碰撞** |
+| `示例工程_快速入门.eprj2`（80 × 60 mm） | 33 | 86 × 66 mm | 12（1 LED + 3 旋钮 + 8 接插件）+ 4 定位孔 | **最大 0.0006 mm**，12/12 落在器件上 | **PASS** | **0 error** | **0 碰撞** |
 
 核验方式：开口中心取自**导出的面板 Gerber 回溯**（而不是生成器内存里的意图），与主板器件位置比对，
 因此任何单位换算或坐标镜像的 bug 都会在这里暴露。建议铜柱长度：两块板均为 **8.0 mm**。
+
+丝印同样按**产物级**核验：从导出的 Gerber 里回溯 `TOP_SILKSCREEN` 描边，逐一断言不越板框、
+不与任何开口/定位孔相交。摆放阶段先用逐字宽度模型（在 `4.1.126` 上实测字形步进得到）预测包围盒，
+构建后再读回编辑器自己算的 `getPrimitivesBBox` 做二次确认，两道都过才算 PASS。
 
 ## 快速开始
 
@@ -47,12 +51,15 @@ python -m fr4_panel_agent build `
 
 产物：
 
-- `output/<name>/report.json` — 器件识别、开孔方案、DRC/DFM/偏心核验与验收结论；
-- `output/<name>/overlay_check.png` — 主板 + 面板叠图核验（标题标注最大偏心 mm）；
-- `output/<name>/panel_effect_black.png` / `panel_effect_white.png` — 嘉立创配色效果图；
+- `output/<name>/report.json` — 器件识别、开孔方案、DRC/DFM/偏心/丝印核验与验收结论；
+- `output/<name>/overlay_check.png` — 主板 + 面板叠图核验（标题标注**本工具实测的开口偏心**与 DRC/DFM/丝印判定）；
+- `output/<name>/panel_effect_black.png` / `panel_effect_white.png` — 嘉立创配色效果图
+  （浅/深对比画布 + 外框与开孔浅色描边倒角，可直接发社区）；
 - `output/<name>/Panel_Gerber.zip` — 从面板工程导出的 Gerber（含 NPTH 定位孔）；
 - 面板 `.eprj3` 工程本身创建在编辑器工程根目录（默认
   `C:/Users/Admin/Documents/LCEDA-Pro/projects/<name>/`），可直接打开、改版、下单。
+  工程名由主板名确定性推导（SHA-256 后缀），同一块主板重复 build 会**复用同一个工程目录**并整体重绘，
+  不会在工程根目录里堆出多份近似副本。
 
 **主板只读**：读取阶段只打开工程并读取画布数据，不会写入或改动原工程。
 
@@ -85,8 +92,8 @@ python -m fr4_panel_agent build `
 | :--- | :--- |
 | `extractor.py` | 通过 `EdaCliClient` 只读读取主板：板框、器件（封装/坐标/正反面）、焊盘与钻孔；统一换算为 mm |
 | `classifier.py` | 规则识别交互器件（设计ator 前缀 + 权威封装名分层判定），分配开孔类型与公差，估算建议铜柱长度；可选 LLM **仅作建议** |
-| `generator.py` | 调用 CLI 创建面板 `.eprj3`，在 `BOARD_OUTLINE` 画外框/圆角开孔槽、NPTH 定位孔，在 `TOP_SILKSCREEN` 写功能丝印，跑 `PCB_Drc.check` 并导出 Gerber |
-| `preview.py` | 从导出 Gerber 回溯开口并与器件比对（偏心 ≤ 0.05 mm）、`check_panel_dfm` 校验、叠图 PNG 与板色效果图 |
+| `generator.py` | 调用 CLI 创建面板 `.eprj3`，在 `BOARD_OUTLINE` 画外框/圆角开孔槽、NPTH 定位孔，在 `TOP_SILKSCREEN` 写功能丝印（**逐标签防碰撞候选位**：下→上→右→左挑首个无碰撞位，并回读编辑器包围盒复核），跑 `PCB_Drc.check` 并导出 Gerber |
+| `preview.py` | 从导出 Gerber 回溯开口并与器件比对（偏心 ≤ 0.05 mm）、回溯丝印做越界/压孔检查、`check_panel_dfm` 校验、叠图 PNG 与板色效果图（自绘，标题只报本工具实测指标） |
 | `cli.py` | `python -m fr4_panel_agent build --board <eprj3> --out <dir> [--color black]` |
 
 分类器为何“设计ator 优先级不是最高”：`LED0805` 封装就是 LED（该板把指示灯命名为 `D2`），而
@@ -102,7 +109,7 @@ python -m fr4_panel_agent build `
 | 主板 `.eprj3` 无头读取与会话管理 | `eda_core.cli.EdaCliClient` |
 | 面板 Gerber 解析、闭合轮廓回溯 | `eda_core.geometry.parse_gerber` / `trace_closed_outlines` |
 | 铣刀内角圆角与最小槽宽工艺校验 | `eda_core.geometry.check_panel_dfm` |
-| 主板 + 面板叠图 PNG 与孔心偏差 | `eda_core.geometry.render_overlay_png` |
+| 主板 + 面板叠图核验 | 复用 `eda_core.geometry` 的孔/多边形几何与 `configure_cjk_fonts`；叠图 PNG 由本仓库自绘，标题只报本工具验收指标 |
 | 中文标题字体回退（消除方框） | `eda_core.geometry.configure_cjk_fonts` |
 
 安装：

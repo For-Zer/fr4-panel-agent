@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from fr4_panel_agent.cli import COLOUR_CHOICES, main
+from fr4_panel_agent.generator import _stable_suffix
 
 
 class TestArguments:
@@ -81,7 +82,7 @@ class TestBuildEndToEnd:
         if not board.exists():
             pytest.skip("555 project not present")
         out = tmp_path_factory.mktemp("cli_build")
-        name = f"fr4-cli-{abs(hash(str(out))) % 1000000}"
+        name = f"fr4-cli-{_stable_suffix(str(out))}"
         return build(board, out, colour="black", friendly_name=name)
 
     def test_acceptance_is_ok(self, report) -> None:

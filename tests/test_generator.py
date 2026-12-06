@@ -24,8 +24,12 @@ from fr4_panel_agent.generator import (
     PILOT_HOLE_MM,
     PanelLayout,
     _ring_coordinates,
+    _safe_project_name,
+    _stable_suffix,
     build_panel_layout,
     extract_archive_geometry,
+    silk_clearance_issues,
+    silk_text_extent,
 )
 
 BOARD_555 = Path("C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/呼吸灯板-555.eprj3")
@@ -175,6 +179,56 @@ class TestPanelLayout:
         assert "test-board" in texts
         assert "SPACER" in texts
 
+    def test_every_silkscreen_label_box_stays_in_the_panel_and_off_every_opening(self) -> None:
+        """The invariant the panel ships under: silk never crosses a hole or the edge.
+
+        This is asserted on the *predicted* cell that the generator reserves for each string
+        (the editor's own box is checked separately after the build), against the panel outline
+        and every opening and pilot polygon.
+        """
+        layout = _layout(
+            _led(x=20.0, y=-20.0),
+            _led("D2", x=70.0, y=-14.0),
+            _connector(x=50.0, y=-30.0),
+            _resistor(x=10.0, y=-50.0),
+        )
+        boxes = [feature for feature in layout.silkscreen if feature.bbox is not None]
+        assert len(boxes) == len(layout.silkscreen)
+        obstacles = [feature.polygon for feature in (*layout.cutouts, *layout.pilots)]
+        for feature in boxes:
+            assert layout.outline.contains(feature.bbox), f"{feature.label} leaves the panel"
+            for obstacle in obstacles:
+                assert not feature.bbox.intersects(obstacle), (
+                    f"{feature.label} touches {obstacle.bounds}"
+                )
+        assert silk_clearance_issues(layout) == []
+
+    def test_silkscreen_labels_do_not_collide_with_each_other(self) -> None:
+        """Two labels on adjacent openings must not be allowed to overprint."""
+        layout = _layout(_led(x=20.0, y=-20.0), _led("D2", x=22.0, y=-20.0))
+        assert silk_clearance_issues(layout) == []
+
+    def test_title_is_centred_rather_than_pinned_to_a_corner_hole(self) -> None:
+        """A bottom-left anchor is exactly where the fastener hole is; the title must avoid it."""
+        layout = _layout(_led())
+        title = next(feature for feature in layout.silkscreen if feature.label == "title")
+        assert title.center is not None and title.bbox is not None
+        minx, _miny, maxx, _maxy = layout.outline.bounds
+        title_centre = (title.bbox.bounds[0] + title.bbox.bounds[2]) / 2.0
+        assert title_centre == pytest.approx((minx + maxx) / 2.0, abs=0.6)
+        for pilot in layout.pilots:
+            assert not title.bbox.intersects(pilot.polygon)
+
+    def test_collision_aware_placement_moves_a_label_off_an_opening(self) -> None:
+        """A second part directly under a label's nominal spot forces the next candidate."""
+        layout = _layout(
+            _led(x=20.0, y=-20.0),
+            _led("D2", x=20.0, y=-23.6),
+        )
+        labels = {feature.designator: feature for feature in layout.silkscreen if feature.designator}
+        assert labels["D1"].center != labels["D2"].center
+        assert silk_clearance_issues(layout) == []
+
     def test_a_board_without_an_outline_is_rejected(self) -> None:
         from fr4_panel_agent.generator import GeneratorError
 
@@ -192,6 +246,16 @@ class TestPanelLayout:
             margin_mm=0.5,
         )
         assert any("panel edge" in warning for warning in layout.warnings)
+
+    def test_panel_project_name_is_deterministic_so_a_rebuild_replaces_it(self) -> None:
+        """A random suffix filled the user's project root with near-duplicate deliveries."""
+        board = MotherboardSpec(project="x", friendly_name="呼吸灯板-555")
+        first = _safe_project_name(board, _stable_suffix(board.friendly_name))
+        second = _safe_project_name(board, _stable_suffix(board.friendly_name))
+        assert first == second
+        assert first.isascii() and " " not in first
+        other = MotherboardSpec(project="x", friendly_name="示例工程_快速入门")
+        assert _safe_project_name(other, _stable_suffix(other.friendly_name)) != first
 
     def test_ring_coordinates_drops_the_closing_vertex(self) -> None:
         from shapely.geometry import Polygon
@@ -243,6 +307,44 @@ class TestRealBoardLayout:
             assert feature.polygon.centroid.x == pytest.approx(feature.center[0], abs=0.05)
             assert feature.polygon.centroid.y == pytest.approx(feature.center[1], abs=0.05)
 
+    def test_real_board_silkscreen_avoids_every_opening_and_pilot_hole(
+        self, layout: PanelLayout
+    ) -> None:
+        """The reported defect: the title and labels pressed into the corner hole and openings.
+
+        Asserted on the real 555 board, so a regression in the placement solver fails here
+        rather than at the fab.
+        """
+        assert silk_clearance_issues(layout) == []
+        title = next(feature for feature in layout.silkscreen if feature.label == "title")
+        standoff = next(feature for feature in layout.silkscreen if feature.label == "standoff")
+        for feature in (title, standoff):
+            assert layout.outline.contains(feature.bbox)
+            for pilot in layout.pilots:
+                assert not feature.bbox.intersects(pilot.polygon)
+
+    def test_real_board_silkscreen_text_width_model_is_conservative(
+        self, layout: PanelLayout
+    ) -> None:
+        """The reserved cell must never be narrower than the editor's own measured box.
+
+        Measured widths from the editor (``pcb_Primitive.getPrimitivesBBox``) are the ground
+        truth for how much room a string takes; the model is allowed to over-estimate, never to
+        under-estimate.
+        """
+        measured = {
+            "呼吸灯板-555 PANEL": 14.400,
+            "SPACER 8.0mm": 12.4314,
+            "CN1": 2.5711,
+            "D2": 1.8726,
+        }
+        for feature in layout.silkscreen:
+            expected = measured.get(feature.text)
+            if expected is None:
+                continue
+            width, _height = silk_text_extent(feature.text)
+            assert width >= expected - 1e-6, f"{feature.text}: {width:.3f} < {expected:.3f}"
+
 
 # ---------------------------------------------------------------------------
 # Generation through the editor
@@ -266,7 +368,7 @@ class TestGenerationRoundTrip:
         spec = _spec(_led(x=20.0, y=-20.0), _connector(x=50.0, y=-30.0), _resistor(x=10.0, y=-50.0))
         classified = classify_interactive_parts(spec)
         layout = build_panel_layout(spec, classified)
-        name = f"fr4-test-{abs(hash(str(out))) % 1000000}"
+        name = f"fr4-test-{_stable_suffix(str(out))}"
         project = generate_panel_project(layout, out, friendly_name=name)
         return {"layout": layout, "classification": classified, "spec": spec, "project": project, "out": out}
 
@@ -341,6 +443,31 @@ class TestGenerationRoundTrip:
         geometry = extract_archive_geometry(generated["project"].gerber_path)
         issues = check_panel_dfm(geometry["outline"], geometry["cutouts"])
         assert [issue for issue in issues if issue.severity == "error"] == []
+
+    def test_editor_reported_silk_boxes_clear_every_opening(self, generated) -> None:
+        """Check the editor's **real** text boxes, not only the generator's prediction.
+
+        ``generate_panel_project`` reads each string's bounding box back from the editor.  This
+        asserts the shipped texts land inside the panel and clear every opening and pilot hole.
+        """
+        from shapely.geometry import box as shapely_box
+
+        project = generated["project"]
+        assert project.silk_boxes, "no silkscreen bounding box was read back from the editor"
+        assert not [
+            warning for warning in project.warnings if "silkscreen" in warning
+        ], project.warnings
+        layout = generated["layout"]
+        obstacles = [feature.polygon for feature in (*layout.cutouts, *layout.pilots)]
+        for entry in project.silk_boxes:
+            text_box = shapely_box(entry["minX"], entry["minY"], entry["maxX"], entry["maxY"])
+            assert layout.outline.contains(text_box), f"{entry['label']} leaves the panel"
+            for obstacle in obstacles:
+                assert not text_box.intersects(obstacle), f"{entry['label']} touches a hole"
+        # The model must not be narrower than what the editor actually drew.
+        for entry in project.silk_boxes:
+            width, _height = silk_text_extent(entry["text"])
+            assert (entry["maxX"] - entry["minX"]) <= width + 0.35, entry
 
     def test_regenerating_replaces_instead_of_stacking(self, generated) -> None:
         """Rebuilding the same project must not double the geometry."""
