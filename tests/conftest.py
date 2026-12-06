@@ -16,7 +16,12 @@ from typing import Iterable
 
 #: Prefixes the integration tests use for the throwaway projects they create.  Only a folder
 #: whose name starts with one of these may ever be removed by :func:`remove_scratch_project`.
-SCRATCH_PROJECT_PREFIXES: tuple[str, ...] = ("fr4-test-", "fr4-verify-", "fr4-cli-")
+SCRATCH_PROJECT_PREFIXES: tuple[str, ...] = (
+    "fr4-test-",
+    "fr4-verify-",
+    "fr4-cli-",
+    "fr4-revise-",
+)
 
 #: Real deliverables that must never be removed, even if a test name happened to collide.
 PROTECTED_PROJECT_NAMES: frozenset[str] = frozenset(

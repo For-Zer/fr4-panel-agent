@@ -7,6 +7,7 @@ editor: the pipeline itself is covered by ``test_generator.py``'s integration cl
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,40 @@ class TestArguments:
         text = capsys.readouterr().out
         for expected in ("--board", "--out", "--color", "--project-root", "--margin-mm"):
             assert expected in text
+
+    def test_revise_is_a_documented_subcommand(self, capsys) -> None:
+        with pytest.raises(SystemExit):
+            main(["revise", "--help"])
+        text = capsys.readouterr().out
+        for expected in ("--report", "--instruction", "--out"):
+            assert expected in text
+
+    def test_revise_rejects_an_unknown_instruction(self, tmp_path: Path) -> None:
+        """An unreadable instruction is an input error: exit 2, not a crash."""
+        report = tmp_path / "report.json"
+        report.write_text(
+            json.dumps(
+                {
+                    "board": {"project": str(tmp_path / "board.eprj3"), "width_mm": 80.0},
+                    "panel": {"width_mm": 86.0, "silkscreen": []},
+                    "project": {"project_path": str(tmp_path / "proj")},
+                    "images": {"colour": "black"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        code = main(
+            [
+                "revise",
+                "--report",
+                str(report),
+                "--instruction",
+                "把面板变成圆形",
+                "--out",
+                str(tmp_path / "out"),
+            ]
+        )
+        assert code == 2
 
 
 class TestAcceptanceDecision:
@@ -128,6 +163,83 @@ class TestBuildEndToEnd:
         archive = Path(report["project"]["gerber_path"])
         assert archive.exists()
         assert archive.stat().st_size > 1_000
+
+
+@pytest.mark.integration
+class TestReviseEndToEnd:
+    """A revision must produce a real, verified panel — not just a edited JSON."""
+
+    @pytest.fixture(scope="class")
+    @staticmethod
+    def revised(tmp_path_factory) -> dict:
+        from conftest import remove_scratch_project
+
+        from fr4_panel_agent.cli import build, revise
+
+        board = Path(
+            "C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/呼吸灯板-555.eprj3"
+        )
+        if not board.exists():
+            pytest.skip("555 project not present")
+        out = tmp_path_factory.mktemp("revise_build")
+        name = f"fr4-revise-{_stable_suffix(str(out))}"
+        original = build(board, out / "base", colour="black", friendly_name=name)
+        revised = revise(
+            original["report_path"],
+            out / "revised",
+            instruction="CN1 开孔放大 0.2mm",
+        )
+        try:
+            yield {"original": original, "revised": revised, "name": name}
+        finally:
+            remove_scratch_project(original, project_root=PROJECT_ROOT)
+            remove_scratch_project(revised, project_root=PROJECT_ROOT)
+
+    def test_the_revision_produced_a_verified_panel(self, revised) -> None:
+        acceptance = revised["revised"]["acceptance"]
+        assert acceptance["ok"] is True, revised["revised"]["warnings"]
+        assert acceptance["drc_passed"] is True
+        assert acceptance["dfm_error_count"] == 0
+
+    def test_the_revision_is_recorded_with_its_operations(self, revised) -> None:
+        revision = revised["revised"]["revision"]
+        assert revision["instruction"] == "CN1 开孔放大 0.2mm"
+        assert revision["operations"][0]["op"] == "resize_opening"
+        assert revision["operations"][0]["designator"] == "CN1"
+        assert revision["operations"][0]["delta_mm"] == 0.2
+
+    def test_the_named_opening_grew_and_the_others_did_not(self, revised) -> None:
+        before = {
+            cutout["designator"]: cutout["bounds"]
+            for cutout in revised["original"]["panel"]["cutouts"]
+            if cutout.get("designator")
+        }
+        after = {
+            cutout["designator"]: cutout["bounds"]
+            for cutout in revised["revised"]["panel"]["cutouts"]
+            if cutout.get("designator")
+        }
+        assert set(before) == set(after)
+        for designator, bounds in before.items():
+            if designator == "CN1":
+                continue
+            assert after[designator] == pytest.approx(bounds, abs=1e-3), designator
+        width_before = before["CN1"][2] - before["CN1"][0]
+        width_after = after["CN1"][2] - after["CN1"][0]
+        assert width_after - width_before == pytest.approx(0.2, abs=1e-3)
+
+    def test_the_revision_gets_its_own_project_so_the_base_is_not_overwritten(
+        self, revised
+    ) -> None:
+        base_project = revised["original"]["project"]["project_path"]
+        revised_project = revised["revised"]["project"]["project_path"]
+        assert Path(base_project) != Path(revised_project)
+        assert Path(revised_project).name.endswith("-rev")
+        assert Path(base_project).exists() and Path(revised_project).exists()
+
+    def test_the_revision_wrote_its_images(self, revised) -> None:
+        assert Path(revised["revised"]["images"]["overlay_png"]).exists()
+        assert Path(revised["revised"]["images"]["effect_png"]).exists()
 
 
 class TestScratchProjectCleanup:

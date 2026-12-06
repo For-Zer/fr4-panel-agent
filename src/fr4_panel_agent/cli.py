@@ -28,8 +28,9 @@ from .preview import (
     render_panel_effect_png,
     verify_panel_against_board,
 )
+from .revise import RevisionError
 
-__all__ = ["main", "build"]
+__all__ = ["main", "build", "revise", "build_revised"]
 
 #: Panel colourways offered by the JLC process.
 COLOUR_CHOICES = ("black", "white")
@@ -69,6 +70,31 @@ def build(
         friendly_name=friendly_name,
     )
 
+    return _finish_build(
+        board,
+        classification,
+        layout,
+        project,
+        out_path,
+        colour=colour,
+    )
+
+
+def _finish_build(
+    board: Any,
+    classification: Any,
+    layout: Any,
+    project: Any,
+    out_path: Path,
+    *,
+    colour: str,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify a built panel, render its images, and write the report.
+
+    Shared by :func:`build` and the revision path so a revised panel is verified exactly like a
+    freshly built one — a revision that quietly broke DFM would otherwise ship unverified.
+    """
     verification = verify_panel_against_board(
         board,
         layout,
@@ -108,10 +134,68 @@ def build(
         },
         "warnings": [*board.warnings, *classification.warnings, *layout.warnings, *project.warnings, *verification.warnings],
     }
+    if extra:
+        report.update(extra)
     report_path = out_path / "report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     report["report_path"] = str(report_path).replace("\\", "/")
     return report
+
+
+def build_revised(
+    board: Any,
+    classification: Any,
+    layout: Any,
+    out_dir: Path,
+    *,
+    colour: str,
+    instruction: str,
+    plan: Any,
+    project_root: str | Path = "C:/Users/Admin/Documents/LCEDA-Pro/projects",
+    friendly_name: str | None = None,
+) -> dict[str, Any]:
+    """Materialise a revised layout as a real panel project, then verify it like a fresh build.
+
+    A revision is only useful if the resulting panel is manufacturable, so it goes through the
+    same generator and the same verification — there is no "revise-only" output path that skips
+    DRC, DFM or the hole-centre check.
+    """
+    from .revise import revision_report
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    project = generate_panel_project(
+        layout,
+        out_path,
+        project_root=project_root,
+        friendly_name=friendly_name,
+    )
+    report = _finish_build(
+        board,
+        classification,
+        layout,
+        project,
+        out_path,
+        colour=colour,
+        extra={"revision": revision_report(plan, layout, colour=colour)},
+    )
+    return report
+
+
+def revise(
+    report_path: str | Path,
+    out_dir: str | Path,
+    *,
+    instruction: str,
+    colour: str | None = None,
+    adapter: Any | None = None,
+) -> dict[str, Any]:
+    """Apply a natural-language revision to a previously built panel and rebuild it."""
+    from .revise import revise_from_report
+
+    return revise_from_report(
+        report_path, out_dir, instruction=instruction, colour=colour, adapter=adapter
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -145,7 +229,45 @@ def main(argv: list[str] | None = None) -> int:
     )
     build_cmd.add_argument("--title", default=None, help="silkscreen title override")
 
+    revise_cmd = sub.add_parser(
+        "revise", help="apply a natural-language revision to a previously built panel"
+    )
+    revise_cmd.add_argument(
+        "--report",
+        required=True,
+        help="report.json of the build to revise (supplies the board and shipped options)",
+    )
+    revise_cmd.add_argument("--instruction", required=True, help="natural-language revision")
+    revise_cmd.add_argument("--out", required=True, help="output directory for the revised panel")
+    revise_cmd.add_argument(
+        "--color",
+        choices=COLOUR_CHOICES,
+        default=None,
+        help="override the colourway (the report's colour is kept otherwise)",
+    )
+    revise_cmd.add_argument(
+        "--project-root",
+        default="C:/Users/Admin/Documents/LCEDA-Pro/projects",
+        help="editor project root the revised panel .eprj3 is created in",
+    )
+    revise_cmd.add_argument("--name", default=None, help="revised panel project friendly name")
+
     args = parser.parse_args(argv)
+
+    if args.command == "revise":
+        try:
+            report = revise(
+                args.report,
+                args.out,
+                instruction=args.instruction,
+                colour=args.color,
+            )
+        except (ExtractionError, GeneratorError, VerificationError, RevisionError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        _print_revision(args.instruction, report)
+        return 0 if report["acceptance"]["ok"] else 1
+
     if args.command != "build":  # pragma: no cover - argparse guarantees the subcommand
         parser.error(f"unknown command {args.command!r}")
 
@@ -165,6 +287,33 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    _print_build(report)
+    return 0 if report["acceptance"]["ok"] else 1
+
+
+def _print_revision(instruction: str, report: dict[str, Any]) -> None:
+    """Print a revised build, leading with the instruction that produced it."""
+    print(f"instruction       : {instruction}")
+    revision = report.get("revision") or {}
+    operations = revision.get("operations") or []
+    if operations:
+        print("operations        :")
+        for operation in operations:
+            detail = ", ".join(
+                f"{key}={value}"
+                for key, value in operation.items()
+                if key not in ("op",) and value not in ("", None)
+            )
+            print(f"  - {operation['op']}" + (f" ({detail})" if detail else ""))
+    if revision.get("notes"):
+        print("revision notes    :")
+        for note in revision["notes"]:
+            print(f"  - {note}")
+    _print_build(report)
+
+
+def _print_build(report: dict[str, Any]) -> None:
+    """The build summary shared by ``build`` and ``revise``, ending with the verdict."""
     board = report["board"]
     panel = report["panel"]
     project = report["project"]
